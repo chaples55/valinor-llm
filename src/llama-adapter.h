@@ -4,6 +4,7 @@
 
 #include "ggml-cpp.h"
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,24 +20,57 @@ struct llama_adapter_cvec {
 
     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
 
+    // Normalize a single layer direction d into unit vector v = d/|d| and return |d| in *out_norm.
+    // Returns false if any element is non-finite. If |d| == 0, writes zeros to dst and sets *out_norm = 0.
+    LLAMA_API static bool normalize_direction(const float * src, float * dst, int32_t n_embd, float * out_norm);
+
+    // Build projection graph nodes: cur - scale * (cur . unit_dir) * unit_dir.
+    // Returns cur unchanged when scale == 0.0f.
+    LLAMA_API static ggml_tensor * build_project(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * unit_dir, float scale);
+
+    int mode() const {
+        return mode_;
+    }
+
+    // |d| of the loaded direction at layer il (project mode); the tensors hold d/|d|
+    float layer_scale(int il) const {
+        return (il >= 0 && (size_t) il < norms.size()) ? norms[il] : 1.0f;
+    }
+
+    uint32_t get_n_nodes() const {
+        if (layer_start < 0 || layer_end < layer_start || tensors.empty()) {
+            return 0;
+        }
+        const int32_t lo = std::max<int32_t>(layer_start, 1);
+        const int32_t hi = std::min<int32_t>(layer_end, (int32_t) tensors.size() - 1);
+        if (hi < lo) {
+            return 0;
+        }
+        const uint32_t n_layers = (uint32_t) (hi - lo + 1);
+        return mode_ == LLAMA_CVEC_MODE_PROJECT ? n_layers * 9u : n_layers;
+    }
+
     bool apply(
             const llama_model & model,
             const float * data,
             size_t len,
             int32_t n_embd,
             int32_t il_start,
-            int32_t il_end);
+            int32_t il_end,
+            int32_t mode);
 
 private:
     bool init(const llama_model & model);
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+    int32_t mode_       = LLAMA_CVEC_MODE_ADD;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     std::vector<ggml_tensor *> tensors; // per layer
+    std::vector<float> norms;           // per layer, |d| after the load-time scale (project mode)
 };
 
 using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;

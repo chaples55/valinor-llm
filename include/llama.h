@@ -794,11 +794,20 @@ extern "C" {
             size_t n_adapters,
             float * scales);
 
+    // How llama_set_adapter_cvec applies the vector per layer (the graph side):
+    //   ADD     : h <- h + d
+    //   PROJECT : h <- h - s (h . v) v, v = d/|d|, s = |d|, per residual stream of every token
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD     = 0,
+        LLAMA_CVEC_MODE_PROJECT = 1,
+    };
+
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
     // the currently loaded vector.
     // n_embd should be the size of a single layer's control, and data should point
     // to an n_embd x n_layers buffer starting from layer 1.
     // il_start and il_end are the layer range the vector should apply to (both inclusive)
+    // mode is a llama_cvec_mode (LLAMA_CVEC_MODE_ADD or LLAMA_CVEC_MODE_PROJECT).
     // See llama_control_vector_load in common to load a control vector.
     LLAMA_API int32_t llama_set_adapter_cvec(
             struct llama_context * ctx,
@@ -806,7 +815,8 @@ extern "C" {
                           size_t   len,
                          int32_t   n_embd,
                          int32_t   il_start,
-                         int32_t   il_end);
+                         int32_t   il_end,
+                         int32_t   mode);
 
     //
     // Memory

@@ -70,6 +70,12 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--spec-skip-prefill-taps` / `--no-spec-skip-prefill-taps` | off | Auto-enabled on single-slot native DFlash2/DSpine MoE models when `--spec-prefill-evict > 0` or `ctx ≥ 65536` | Skip target `layer_inp` tap emission and extraction on non-tail prompt chunks, saving ~49 MiB fixed compute buffer during long prefill. |
 | `--spec-prefill-evict N` | `0` (off) | `16384` on single-slot native DFlash2/DSpine discrete-GPU MoE (`< 22 GiB` free VRAM, or `< 32 GiB` at `≥ 512K` ctx) when `!PARTIAL_ARENA` & `headroom ≥ shadow + 2 GiB` | Keep native GPU DFlash2/DSpine weights in a pinned host shadow and borrow VRAM from `moe-cache` only outside long prompts (`> N` remaining tokens), reclaiming `~580–1,123 MiB` of hot prefill/expert VRAM with `~11–58 ms` restore. |
 
+### Control Vectors
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `--cvec-mode add\|project` | `add` | untouched | How loaded control vectors (`--control-vector` / `--control-vector-scaled`) are applied per layer: `add` (`h ← h + d`, stock `llama.cpp`) or `project` (`h ← h − s·(h·v)·v`, `v = d/\|d\|`, `s = \|d\|`, orthogonal projection per residual stream — required for refusal-direction vectors such as `Muse-Glimmer-1.5-30B-refusal-direction` and Qwen4 GSQ-RCO). Synced across both TP=2 ranks and 2-stage pipelines automatically. |
+
 ---
 
 ## Environment Variables

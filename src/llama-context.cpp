@@ -2789,12 +2789,44 @@ bool llama_context::set_adapter_cvec(
                  size_t   len,
                 int32_t   n_embd,
                 int32_t   il_start,
-                int32_t   il_end) {
-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+                int32_t   il_end,
+                int32_t   mode) {
+    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, mode = %d\n", __func__, il_start, il_end, mode);
 
-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end, mode);
 
     sched_need_reserve = true;
+
+    if (res && tp_rank1) {
+        res = tp_rank1->cvec->apply(tp_rank1->model, data, len, n_embd, il_start, il_end, mode);
+        tp_rank1->sched_need_reserve = true;
+    }
+    if (res && stage_first) {
+        res = stage_first->cvec->apply(stage_first->model, data, len, n_embd, il_start, il_end, mode);
+        stage_first->sched_need_reserve = true;
+    }
+
+    if (!res) {
+        cvec->apply(model, nullptr, 0, 0, -1, -1, LLAMA_CVEC_MODE_ADD);
+        if (tp_rank1) {
+            tp_rank1->cvec->apply(tp_rank1->model, nullptr, 0, 0, -1, -1, LLAMA_CVEC_MODE_ADD);
+            tp_rank1->sched_need_reserve = true;
+        }
+        if (stage_first) {
+            stage_first->cvec->apply(stage_first->model, nullptr, 0, 0, -1, -1, LLAMA_CVEC_MODE_ADD);
+            stage_first->sched_need_reserve = true;
+        }
+    } else if (data == nullptr) {
+        LLAMA_LOG_INFO("%s: cleared control vector\n", __func__);
+    } else {
+        LLAMA_LOG_INFO("%s: applied control vector (mode=%s, layers=%d..%d%s%s)\n",
+                __func__,
+                mode == LLAMA_CVEC_MODE_PROJECT ? "project" : "add",
+                il_start,
+                il_end,
+                tp_rank1    ? ", tp_rank1=synced"    : "",
+                stage_first ? ", stage_first=synced" : "");
+    }
 
     return res;
 }
@@ -5375,6 +5407,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    }
+
+    if (cvec) {
+        res += cvec->get_n_nodes();
     }
 
     if (cparams.training) {
@@ -7983,8 +8019,9 @@ int32_t llama_set_adapter_cvec(
                size_t   len,
               int32_t   n_embd,
               int32_t   il_start,
-              int32_t   il_end) {
-    bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
+              int32_t   il_end,
+              int32_t   mode) {
+    bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, mode);
 
     return res ? 0 : -1;
 }

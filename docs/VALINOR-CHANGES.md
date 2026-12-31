@@ -6,6 +6,22 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-31 — Control-Vector Projection Mode (`--cvec-mode add|project`) & TP=2 / Pipeline Sync (#24)
+
+- **Control-Vector Projection Mode — Port of `freriadoc/Avalon#181` & Issue #24 (`include/llama.h`, `src/llama-adapter.{h,cpp}`, `src/llama-context.{h,cpp}`, `common/{common.h,common.cpp,arg.cpp,speculative.cpp}`, `src/models/{qwen4exp.cpp,hy-v4.cpp}`, `docs/VALINOR-FLAGS-REFERENCE.md`):**
+  - Added `--cvec-mode add|project` (default `add`, preserving stock `llama.cpp` additive semantics `h ← h + d` when omitted) and `enum llama_cvec_mode` (`LLAMA_CVEC_MODE_ADD = 0`, `LLAMA_CVEC_MODE_PROJECT = 1`) on `llama_set_adapter_cvec(..., int32_t mode)`.
+  - In `project` mode (`h ← h − s·(h·v)·v` per residual stream of every token, with unit direction `v = d/|d|` and per-layer scale `s = |d|` computed in `double` precision at load time), `llama_adapter_cvec::apply_to()` / `build_project()` projects out the component along `v` across 1D, 2D (`muse-glimmer`, `nemotron_h_moe`, standard models), and 3D hyper-connection (`qwen4exp`, `hy_v4_flash`, `hy_v4`) residuals via `ggml_mul` + `ggml_sum_rows` + optional `ggml_scale` + `ggml_mul_mat` outer product + `ggml_sub`.
+  - Added the `build_cvec(res_hc, il)` hook after the layer's second `build_hc_combine` in `src/models/qwen4exp.cpp` (and matching `build_cvec(inpL, il)` in `src/models/hy-v4.cpp`); no-op with zero added graph nodes when no control vector is loaded or outside `--control-vector-layer-range`.
+- **Valinor Hardening Beyond Upstream PR #181:**
+  - **2-GPU Tensor Parallel (`tp_rank1`) & 2-Stage Pipeline (`stage_first`) Parity:** `llama_context::set_adapter_cvec()` now forwards control-vector application/clear and `sched_need_reserve = true` to both `tp_rank1` and `stage_first` (with atomic rollback on error), preventing rank 0 / rank 1 residual divergence under `LLAMA_TP=1`.
+  - **Zero-Norm Bypass, Re-Apply Hygiene & Validation:** Short-circuits `scale == 0.0f` in `build_project()` so sparse/unsteered layers emit zero graph ops; clears previously allocated cvec buffers before re-apply so omitted layers cannot retain stale directions; rejects invalid modes and non-finite (`NaN`/`Inf`) direction vectors; clears inherited `control_vectors` in `common_base_params_to_speculative()`.
+  - **Graph Node Budget:** Added `llama_adapter_cvec::get_n_nodes()` to `llama_context::graph_max_nodes()` so `project` mode (+7–9 nodes/steered layer) never overflows `ggml_cgraph` capacity.
+- **Validation:**
+  - Added `tests/test-cvec-project.cpp` (6 suites: CLI parsing + speculative hygiene, `normalize_direction`, 1D/2D/3D `build_project` CPU execution across scales `0/0.5/1/2`, sparse/scaled GGUF load, analytical `llama_decode` on synthetic `llama` & `muse-glimmer`, and 3D hyper-connection `llama_decode` on synthetic `qwen4exp`).
+  - Pure-CPU local validation PASS (`test-cvec-project` 6/6, `test-c`, `test-valinor-autopilot`); live AMD HIP GPU validation (`gfx1201` Windows `Muse-Glimmer + DFlash2` and `gfx1100` Linux CT121 `TP=2`) pending.
+
+---
+
 ## 2026-12-30 — Valinor Native Developer Preview (`Muse-Glimmer 30B`, 33-Quant Matrix, RDNA 4 Native FP8 WMMA, Smart Disk KV & Launcher/Monitor Upgrades) (`v1.2.0`)
 
 - **Clean-Room Valinor Native Engine (`/valinor/`, Developer Preview — Opt-In in Launcher & `VALINOR_ENGINE=native`):**

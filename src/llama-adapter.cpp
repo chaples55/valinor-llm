@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -21,13 +22,83 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
     return tensors[il];
 }
 
-ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
-    ggml_tensor * layer_dir = tensor_for(il);
-    if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+bool llama_adapter_cvec::normalize_direction(const float * src, float * dst, int32_t n_embd, float * out_norm) {
+    double sq = 0.0;
+    for (int32_t i = 0; i < n_embd; i++) {
+        const double di = (double) src[i];
+        if (!std::isfinite(di)) {
+            return false;
+        }
+        sq += di * di;
     }
 
-    return cur;
+    const double nrm_d = std::sqrt(sq);
+    const float  nrm   = (float) nrm_d;
+    if (!std::isfinite(nrm)) {
+        return false;
+    }
+
+    if (out_norm) {
+        *out_norm = nrm;
+    }
+
+    if (nrm > 0.0f) {
+        const double inv = 1.0 / nrm_d;
+        for (int32_t i = 0; i < n_embd; i++) {
+            dst[i] = (float) ((double) src[i] * inv);
+        }
+    } else {
+        std::memset(dst, 0, (size_t) n_embd * sizeof(float));
+    }
+
+    return true;
+}
+
+ggml_tensor * llama_adapter_cvec::build_project(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * unit_dir, float scale) {
+    if (unit_dir == nullptr || scale == 0.0f) {
+        return cur;
+    }
+
+    // h <- h - s (h . v) v, per residual stream of every token; the tensor holds the unit direction v and
+    // s = |d| at load time.
+    //   p    = cur (*) v          (v broadcasts over the stream and token dims)
+    //   dot  = sum_rows(p)        [1, streams*tokens]
+    //   corr = v (x) dot          the outer product, [n_embd, streams*tokens]
+    // ggml_mul cannot broadcast two tensors against each other, so the outer product goes through mul_mat.
+    const bool rank3 = ggml_n_dims(cur) > 2;
+
+    ggml_tensor * v1 = rank3
+            ? ggml_reshape_3d(ctx, unit_dir, unit_dir->ne[0], 1, 1)
+            : ggml_reshape_2d(ctx, unit_dir, unit_dir->ne[0], 1);
+
+    ggml_tensor * dot = ggml_sum_rows(ctx, ggml_mul(ctx, cur, v1));
+
+    if (scale != 1.0f) {
+        dot = ggml_scale(ctx, dot, scale);
+    }
+
+    ggml_tensor * a = ggml_reshape_2d(ctx, unit_dir, 1, unit_dir->ne[0]);  // [1, n_embd]
+    ggml_tensor * b = ggml_reshape_2d(ctx, dot, 1, ggml_nelements(dot));   // [1, streams*tokens]
+
+    ggml_tensor * corr = ggml_mul_mat(ctx, a, b);                          // [n_embd, streams*tokens]
+    if (rank3) {
+        corr = ggml_reshape_4d(ctx, corr, unit_dir->ne[0], dot->ne[1], dot->ne[2], dot->ne[3]);
+    }
+
+    return ggml_sub(ctx, cur, corr);
+}
+
+ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+    ggml_tensor * layer_dir = tensor_for(il);
+    if (layer_dir == nullptr) {
+        return cur;
+    }
+
+    if (mode_ == LLAMA_CVEC_MODE_PROJECT) {
+        return build_project(ctx, cur, layer_dir, layer_scale(il));
+    }
+
+    return ggml_add(ctx, cur, layer_dir);
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
@@ -99,14 +170,22 @@ bool llama_adapter_cvec::apply(
         size_t len,
         int32_t n_embd,
         int32_t il_start,
-        int32_t il_end) {
+        int32_t il_end,
+        int32_t mode) {
     const auto & hparams = model.hparams;
 
     if (data == nullptr) {
         // disable the current control vector (but leave allocated for later)
         layer_start = -1;
         layer_end   = -1;
+        mode_       = LLAMA_CVEC_MODE_ADD;
+        norms.clear();
         return true;
+    }
+
+    if (mode != LLAMA_CVEC_MODE_ADD && mode != LLAMA_CVEC_MODE_PROJECT) {
+        LLAMA_LOG_ERROR("%s: invalid control vector mode %d\n", __func__, mode);
+        return false;
     }
 
     if (n_embd != (int) hparams.n_embd) {
@@ -118,17 +197,48 @@ bool llama_adapter_cvec::apply(
         if (!init(model)) {
             return false;
         }
+    } else {
+        // clear previous direction values so omitted/zero layers cannot retain stale data
+        for (auto & buf : bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
     }
 
     layer_start = il_start;
     layer_end   = il_end;
+    mode_       = mode;
+
+    norms.assign(hparams.n_layer(), 0.0f);
+
+    std::vector<float> tmp;
+    if (mode == LLAMA_CVEC_MODE_PROJECT) {
+        tmp.resize((size_t) n_embd);
+    }
 
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
 
-        const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
-        if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+        const size_t off = (size_t) n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
+        if (off + (size_t) n_embd <= len) {
+            if (mode == LLAMA_CVEC_MODE_PROJECT) {
+                // store the unit direction; |d| goes to norms for the graph side
+                float nrm = 0.0f;
+                if (!normalize_direction(data + off, tmp.data(), n_embd, &nrm)) {
+                    LLAMA_LOG_ERROR("%s: non-finite control vector values at layer %zu\n", __func__, il);
+                    layer_start = -1;
+                    layer_end   = -1;
+                    mode_       = LLAMA_CVEC_MODE_ADD;
+                    norms.clear();
+                    return false;
+                }
+                norms[il] = nrm;
+
+                if (nrm > 0.0f) {
+                    ggml_backend_tensor_set(tensors[il], tmp.data(), 0, (size_t) n_embd * ggml_element_size(tensors[il]));
+                }
+            } else {
+                ggml_backend_tensor_set(tensors[il], data + off, 0, (size_t) n_embd * ggml_element_size(tensors[il]));
+            }
         }
     }
 
