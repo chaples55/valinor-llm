@@ -64,7 +64,7 @@ button:disabled { cursor: default; opacity: .5; }
 /* ---------------------------------------------------------------- Memory */
 .mem { background: var(--side); display: flex; flex-direction: column; min-height: 0; padding: 0 22px 20px 24px; }
 .brand { display: flex; align-items: center; gap: 9px; height: 60px; flex: none; font: 600 18px/1 var(--face); letter-spacing: .01em; }
-.star { width: 20px; height: 20px; flex: none; }
+.sword { width: 24px; height: 24px; flex: none; }
 .mem-tog { display: grid; place-items: center; flex: none; width: 28px; height: 28px; margin: 0 -3px 0 -6px; border-radius: var(--r); color: var(--ink-2); }
 .mem-tog svg { width: 16px; height: 16px; }
 .mem-tog:hover { background: var(--well); color: var(--ink); }
