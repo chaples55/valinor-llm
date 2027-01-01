@@ -2,6 +2,7 @@
 
 #include "spec/dflash2_kernels_internal.hpp"
 #include "valinor/core/gguf.hpp"
+#include "valinor/core/shard_reader.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 namespace valinor::engine::spec {
 
@@ -96,28 +98,80 @@ std::optional<int32_t> find_int_by_suffix(
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 
-core::Status read_gguf_tensor_raw(
+std::vector<std::filesystem::path> collect_shard_paths(const core::GgufShardedModel& gguf) {
+    std::vector<std::filesystem::path> out;
+    out.reserve(gguf.shards.size());
+    for (const auto& sh : gguf.shards) {
+        out.push_back(sh.path);
+    }
+    return out;
+}
+
+core::Result<std::span<const uint8_t>> read_gguf_tensor_view(
     const core::GgufShardedModel& gguf,
-    const core::IFileSystem& io,
+    core::DirectShardReader& reader,
     const core::GgufTensorInfo& info,
-    std::vector<uint8_t>& out_buf) {
+    core::AlignedReadBuffer& align_buf) {
     if (info.shard_index >= gguf.shards.size()) {
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "DFlash2: shard_index out of range for " + info.name);
     }
-    auto res = io.read_range(
-        gguf.shards[info.shard_index].path,
-        info.file_offset,
-        static_cast<size_t>(info.byte_size));
+    auto res = reader.read_range_view(
+        info.shard_index, info.file_offset, static_cast<size_t>(info.byte_size), align_buf);
     if (!res.ok()) {
         return res.status();
     }
-    out_buf = std::move(res.value());
-    if (out_buf.size() < info.byte_size) {
+    if (res.value().size() < info.byte_size) {
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "DFlash2: short read for tensor " + info.name);
+    }
+    return res.value();
+}
+
+core::Status repack_rows_tile32_parallel(
+    kernels::QuantId quant,
+    std::span<const uint8_t> raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    std::span<uint8_t> dst_bytes) {
+    const uint32_t rows       = (row_end >= row_start) ? (row_end - row_start) : 0u;
+    const uint32_t hw_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    if (rows < 64u || static_cast<uint64_t>(rows) * cols < 262144ull || hw_threads <= 1u) {
+        return kernels::repack_gguf_rows_to_tile32x256(quant, raw_bytes, row_start, row_end, cols, dst_bytes);
+    }
+    constexpr uint32_t kTileRows = 32u;
+    const uint32_t n_row_tiles = (rows + kTileRows - 1u) / kTileRows;
+    const uint64_t rt_bytes    = kernels::repacked_matrix_bytes(quant, kTileRows, cols);
+    const uint32_t n_workers   = std::min<uint32_t>(8u, std::min<uint32_t>(n_row_tiles, hw_threads));
+    if (rt_bytes == 0ull || n_workers <= 1u) {
+        return kernels::repack_gguf_rows_to_tile32x256(quant, raw_bytes, row_start, row_end, cols, dst_bytes);
+    }
+    std::vector<core::Status> statuses(n_workers, core::Status::Ok());
+    std::vector<std::thread>  threads;
+    threads.reserve(n_workers - 1u);
+    auto run_chunk = [&](uint32_t tid) {
+        const uint32_t rt0 = (tid * n_row_tiles) / n_workers;
+        const uint32_t rt1 = ((tid + 1u) * n_row_tiles) / n_workers;
+        if (rt0 >= rt1) return;
+        const uint32_t r0 = row_start + rt0 * kTileRows;
+        const uint32_t r1 = std::min<uint32_t>(row_end, row_start + rt1 * kTileRows);
+        auto sub_dst = dst_bytes.subspan(
+            static_cast<size_t>(rt0) * static_cast<size_t>(rt_bytes),
+            static_cast<size_t>(rt1 - rt0) * static_cast<size_t>(rt_bytes));
+        statuses[tid] = kernels::repack_gguf_rows_to_tile32x256(quant, raw_bytes, r0, r1, cols, sub_dst);
+    };
+    for (uint32_t tid = 1u; tid < n_workers; ++tid) {
+        threads.emplace_back(run_chunk, tid);
+    }
+    run_chunk(0u);
+    for (auto& th : threads) {
+        th.join();
+    }
+    for (const auto& st : statuses) {
+        if (!st.ok()) return st;
     }
     return core::Status::Ok();
 }
@@ -125,19 +179,21 @@ core::Status read_gguf_tensor_raw(
 // Loads a selector codebook [V, R] into out_bytes as BF16 or F16 (dequantizing quantized codebooks to BF16).
 core::Status load_selector_codebook_bytes(
     const core::GgufShardedModel& gguf,
-    const core::IFileSystem& io,
+    core::DirectShardReader& reader,
     const core::GgufTensorInfo& info,
     bool force_bf16,
     bool& out_is_bf16,
     std::vector<uint8_t>& out_bytes,
-    std::vector<uint8_t>& raw_buf) {
-    if (auto st = read_gguf_tensor_raw(gguf, io, info, raw_buf); !st.ok()) {
-        return st;
+    core::AlignedReadBuffer& align_buf) {
+    auto view_res = read_gguf_tensor_view(gguf, reader, info, align_buf);
+    if (!view_res.ok()) {
+        return view_res.status();
     }
+    const auto raw_view = view_res.value();
     if (!force_bf16 &&
         (info.quant_type == core::GgufQuantType::BF16 || info.quant_type == core::GgufQuantType::F16)) {
         out_is_bf16 = (info.quant_type == core::GgufQuantType::BF16);
-        out_bytes   = std::move(raw_buf);
+        out_bytes.assign(raw_view.begin(), raw_view.end());
         return core::Status::Ok();
     }
     if (info.n_dims < 2u || info.dims[0] == 0u || info.dims[1] == 0u) {
@@ -161,7 +217,7 @@ core::Status load_selector_codebook_bytes(
             "DFlash2: selector codebook inner dim not divisible by quant block size on " + info.name);
     }
     const size_t row_raw_bytes = static_cast<size_t>(cols / bs) * bb;
-    if (raw_buf.size() < static_cast<size_t>(rows) * row_raw_bytes) {
+    if (raw_view.size() < static_cast<size_t>(rows) * row_raw_bytes) {
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "DFlash2: truncated selector codebook buffer on " + info.name);
@@ -171,8 +227,7 @@ core::Status load_selector_codebook_bytes(
     auto* dst_bf16 = reinterpret_cast<uint16_t*>(out_bytes.data());
     std::vector<float> row_f32(cols);
     for (uint32_t r = 0u; r < rows; ++r) {
-        const auto src_row = std::span<const uint8_t>(
-            raw_buf.data() + static_cast<size_t>(r) * row_raw_bytes, row_raw_bytes);
+        const auto src_row = raw_view.subspan(static_cast<size_t>(r) * row_raw_bytes, row_raw_bytes);
         if (auto st = kernels::dequantize_gguf_row_f32(qid, src_row, cols, row_f32); !st.ok()) {
             return st;
         }
@@ -186,11 +241,11 @@ core::Status load_selector_codebook_bytes(
 
 core::Status load_norm_into_host_slab(
     const core::GgufShardedModel& gguf,
-    const core::IFileSystem& io,
+    core::DirectShardReader& reader,
     std::string_view tensor_name,
     uint32_t expected_len,
     uint8_t* dst_slab_ptr,
-    std::vector<uint8_t>& raw_buf) {
+    core::AlignedReadBuffer& align_buf) {
     const auto* info = gguf.find_tensor(tensor_name);
     if (info == nullptr) {
         return core::Status::Error(
@@ -206,20 +261,22 @@ core::Status load_norm_into_host_slab(
             core::ErrorCode::CorruptFormat,
             "DFlash2: element count mismatch on " + std::string(tensor_name));
     }
-    if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) {
-        return st;
+    auto view_res = read_gguf_tensor_view(gguf, reader, *info, align_buf);
+    if (!view_res.ok()) {
+        return view_res.status();
     }
+    const auto raw_view = view_res.value();
 
     auto* dst_f32 = reinterpret_cast<float*>(dst_slab_ptr);
     if (info->quant_type == core::GgufQuantType::F32) {
-        std::memcpy(dst_f32, raw_buf.data(), static_cast<size_t>(expected_len) * sizeof(float));
+        std::memcpy(dst_f32, raw_view.data(), static_cast<size_t>(expected_len) * sizeof(float));
     } else if (info->quant_type == core::GgufQuantType::F16) {
-        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_view.data());
         for (uint32_t i = 0u; i < expected_len; ++i) {
             dst_f32[i] = kernels::f16_to_f32(src[i]);
         }
     } else if (info->quant_type == core::GgufQuantType::BF16) {
-        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_view.data());
         for (uint32_t i = 0u; i < expected_len; ++i) {
             dst_f32[i] = kernels::bf16_to_f32(src[i]);
         }
@@ -233,26 +290,27 @@ core::Status load_norm_into_host_slab(
 
 core::Status repack_matrix_into_host_slab(
     const core::GgufShardedModel& gguf,
-    const core::IFileSystem& io,
+    core::DirectShardReader& reader,
     std::string_view tensor_name,
     uint32_t rows,
     uint32_t cols,
     kernels::QuantId quant,
     uint8_t* dst_slab_ptr,
-    std::vector<uint8_t>& raw_buf) {
+    core::AlignedReadBuffer& align_buf) {
     const auto* info = gguf.find_tensor(tensor_name);
     if (info == nullptr) {
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "DFlash2: missing matrix tensor " + std::string(tensor_name));
     }
-    if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) {
-        return st;
+    auto view_res = read_gguf_tensor_view(gguf, reader, *info, align_buf);
+    if (!view_res.ok()) {
+        return view_res.status();
     }
     const uint64_t out_bytes = kernels::repacked_matrix_bytes(quant, rows, cols);
-    return kernels::repack_gguf_rows_to_tile32x256(
+    return repack_rows_tile32_parallel(
         quant,
-        raw_buf,
+        view_res.value(),
         0u,
         rows,
         cols,
@@ -271,7 +329,7 @@ core::Status repack_row_slice_into_host_slab(
         return core::Status::Ok();
     }
     const uint64_t out_bytes = kernels::repacked_matrix_bytes(quant, slice_rows, cols);
-    return kernels::repack_gguf_rows_to_tile32x256(
+    return repack_rows_tile32_parallel(
         quant,
         raw_bytes,
         row_start,
@@ -729,6 +787,280 @@ core::Status launch_dflash2_selector_score(
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "launch_dflash2_selector_score requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Pure-CPU DFlash2 Host Preloader (zero HIP calls; safe to overlap with target load)
+// ---------------------------------------------------------------------------
+core::Result<DFlash2HostPreload> preload_dflash2_host(
+    const std::filesystem::path& draft_path,
+    bool host_fc_weight) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)draft_path;
+    (void)host_fc_weight;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "preload_dflash2_host requires VALINOR_ENABLE_HIP=ON");
+#else
+    core::RealFileSystem io;
+    core::GgufReadOptions opts{};
+    opts.skip_large_arrays      = true;
+    opts.large_array_threshold  = 1024u;
+    opts.validate_tensor_bounds = true;
+    auto gguf_res = core::read_gguf_sharded(draft_path, opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf = gguf_res.value();
+    auto spec_res = parse_dflash2_spec_from_gguf(gguf);
+    if (!spec_res.ok()) {
+        return spec_res.status();
+    }
+    const auto& sp = spec_res.value();
+
+    const uint32_t H      = sp.hidden_size;
+    const uint32_t FFN    = sp.ffn_size;
+    const uint32_t Q_DIM  = sp.n_head_q * sp.head_dim;
+    const uint32_t KV_DIM = sp.n_head_kv * sp.head_dim;
+    const uint32_t n_taps = static_cast<uint32_t>(sp.target_layers.size());
+    const uint32_t n_grp  = sp.n_conv_groups();
+
+    struct SpanDesc {
+        uint64_t         offset  = 0u;
+        uint32_t         rows    = 0u;
+        uint32_t         cols    = 0u;
+        kernels::QuantId quant   = kernels::QuantId::Unknown;
+        bool             present = false;
+    };
+    struct LayerDesc {
+        uint64_t attn_norm_off      = 0u;
+        uint64_t ffn_norm_off       = 0u;
+        uint64_t q_norm_off         = 0u;
+        uint64_t k_norm_off         = 0u;
+        uint64_t attn_conv_base_off = 0u;
+        uint64_t ffn_conv_base_off  = 0u;
+        bool     has_q_norm         = false;
+        bool     has_k_norm         = false;
+        bool     has_attn_conv      = false;
+        bool     has_ffn_conv       = false;
+        SpanDesc W_q{}, W_k{}, W_v{}, W_o{};
+        SpanDesc W_ffn_gate{}, W_ffn_up{}, W_ffn_down{};
+        SpanDesc W_attn_conv_proj{}, W_ffn_conv_proj{};
+    };
+
+    uint64_t w_cur = 0u;
+    auto reserve_mat = [&](std::string_view name, uint32_t rows, uint32_t cols, bool required, SpanDesc& out_ts) -> core::Status {
+        out_ts = SpanDesc{};
+        const auto* ti = gguf.find_tensor(name);
+        if (ti == nullptr) {
+            if (required) {
+                return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2 missing tensor: " + std::string(name));
+            }
+            return core::Status::Ok();
+        }
+        const auto q = kernels::quant_id_from_gguf(ti->quant_type);
+        if (!kernels::is_implemented_quant(q) || !kernels::is_quant_compiled(q)) {
+            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 uncompiled quant on " + std::string(name));
+        }
+        out_ts.offset  = w_cur;
+        out_ts.rows    = rows;
+        out_ts.cols    = cols;
+        out_ts.quant   = q;
+        out_ts.present = true;
+        w_cur += align_up_256_u64(kernels::repacked_matrix_bytes(q, rows, cols));
+        return core::Status::Ok();
+    };
+    auto reserve_f32 = [&](uint32_t count) noexcept -> uint64_t {
+        const uint64_t off = w_cur;
+        w_cur += align_up_256_u64(static_cast<uint64_t>(count) * sizeof(float));
+        return off;
+    };
+
+    DFlash2HostPreload out{};
+    out.draft_path     = draft_path;
+    out.host_fc_weight = host_fc_weight;
+    out.has_selector   = sp.has_selector;
+
+    SpanDesc fc_span{}, selector_hidden_span{}, standalone_embd_span{}, standalone_head_span{};
+    kernels::QuantId host_fc_quant = kernels::QuantId::Unknown;
+    if (host_fc_weight) {
+        const auto* fci = gguf.find_tensor("fc.weight");
+        if (fci == nullptr) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2 missing tensor: fc.weight");
+        }
+        host_fc_quant = kernels::quant_id_from_gguf(fci->quant_type);
+        if (!kernels::is_implemented_quant(host_fc_quant) || !kernels::is_quant_compiled(host_fc_quant)) {
+            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 uncompiled quant on fc.weight");
+        }
+        out.fc_weight_bytes = align_up_256_u64(kernels::repacked_matrix_bytes(host_fc_quant, H, n_taps * H));
+    } else {
+        if (auto st = reserve_mat("fc.weight", H, n_taps * H, true, fc_span); !st.ok()) return st;
+    }
+    const uint64_t enc_output_norm_off = reserve_f32(H);
+    const uint64_t output_norm_off     = reserve_f32(H);
+    if (sp.has_selector) {
+        if (auto st = reserve_mat("selector_hidden.weight", sp.selector_rank, H, true, selector_hidden_span); !st.ok()) return st;
+    }
+    if (sp.has_standalone_embd) {
+        const auto* ti = gguf.find_tensor("token_embd.weight");
+        if (auto st = reserve_mat("token_embd.weight", static_cast<uint32_t>(ti->dims[1]), H, true, standalone_embd_span); !st.ok()) return st;
+    }
+    if (sp.has_standalone_head) {
+        const auto* ti = gguf.find_tensor("output.weight");
+        if (auto st = reserve_mat("output.weight", static_cast<uint32_t>(ti->dims[1]), H, true, standalone_head_span); !st.ok()) return st;
+    }
+
+    std::vector<LayerDesc> layers(sp.n_layers);
+    for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto& lo = layers[l];
+        lo.attn_norm_off = reserve_f32(H);
+        lo.ffn_norm_off  = reserve_f32(H);
+        if (gguf.find_tensor(p + "attn_q_norm.weight") != nullptr) {
+            lo.has_q_norm = true;
+            lo.q_norm_off = reserve_f32(sp.head_dim);
+        }
+        if (gguf.find_tensor(p + "attn_k_norm.weight") != nullptr) {
+            lo.has_k_norm = true;
+            lo.k_norm_off = reserve_f32(sp.head_dim);
+        }
+        if (auto st = reserve_mat(p + "attn_q.weight", Q_DIM, H, true, lo.W_q); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "attn_k.weight", KV_DIM, H, true, lo.W_k); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "attn_v.weight", KV_DIM, H, true, lo.W_v); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "attn_output.weight", H, Q_DIM, true, lo.W_o); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "ffn_gate.weight", FFN, H, true, lo.W_ffn_gate); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "ffn_up.weight", FFN, H, true, lo.W_ffn_up); !st.ok()) return st;
+        if (auto st = reserve_mat(p + "ffn_down.weight", H, FFN, true, lo.W_ffn_down); !st.ok()) return st;
+        if (gguf.find_tensor(p + "attn_conv_base") != nullptr &&
+            gguf.find_tensor(p + "attn_conv_proj.weight") != nullptr) {
+            lo.has_attn_conv      = true;
+            lo.attn_conv_base_off = reserve_f32(4u * H);
+            if (auto st = reserve_mat(p + "attn_conv_proj.weight", 4u * n_grp, H, true, lo.W_attn_conv_proj); !st.ok()) return st;
+        }
+        if (gguf.find_tensor(p + "ffn_conv_base") != nullptr &&
+            gguf.find_tensor(p + "ffn_conv_proj.weight") != nullptr) {
+            lo.has_ffn_conv      = true;
+            lo.ffn_conv_base_off = reserve_f32(4u * H);
+            if (auto st = reserve_mat(p + "ffn_conv_proj.weight", 4u * n_grp, H, true, lo.W_ffn_conv_proj); !st.ok()) return st;
+        }
+    }
+    out.weights_slab_bytes = align_up_256_u64(std::max<uint64_t>(w_cur, 256ull));
+    out.weights_slab.assign(static_cast<size_t>(out.weights_slab_bytes), 0u);
+    uint8_t* host_slab = out.weights_slab.data();
+
+    core::DirectShardReader shard_reader(collect_shard_paths(gguf));
+    core::AlignedReadBuffer raw_buf;
+
+    if (host_fc_weight) {
+        out.fc_weight_host.assign(static_cast<size_t>(out.fc_weight_bytes), 0u);
+        if (auto st = repack_matrix_into_host_slab(
+                gguf, shard_reader, "fc.weight", H, n_taps * H, host_fc_quant,
+                out.fc_weight_host.data(), raw_buf); !st.ok()) {
+            return st;
+        }
+        out.host_fc_fp8_scale = kernels::compute_tile32x256_fp8_w_scale(
+            host_fc_quant,
+            std::span<const uint8_t>(
+                out.fc_weight_host.data(),
+                static_cast<size_t>(kernels::repacked_matrix_bytes(host_fc_quant, H, n_taps * H))),
+            H, n_taps * H);
+    } else {
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "fc.weight", fc_span.rows, fc_span.cols, fc_span.quant, host_slab + fc_span.offset, raw_buf); !st.ok()) return st;
+    }
+    if (auto st = load_norm_into_host_slab(gguf, shard_reader, "enc.output_norm.weight", H, host_slab + enc_output_norm_off, raw_buf); !st.ok()) return st;
+    if (auto st = load_norm_into_host_slab(gguf, shard_reader, "output_norm.weight", H, host_slab + output_norm_off, raw_buf); !st.ok()) return st;
+    if (selector_hidden_span.present) {
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "selector_hidden.weight", selector_hidden_span.rows, selector_hidden_span.cols, selector_hidden_span.quant, host_slab + selector_hidden_span.offset, raw_buf); !st.ok()) return st;
+    }
+    if (standalone_embd_span.present) {
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "token_embd.weight", standalone_embd_span.rows, standalone_embd_span.cols, standalone_embd_span.quant, host_slab + standalone_embd_span.offset, raw_buf); !st.ok()) return st;
+    }
+    if (standalone_head_span.present) {
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "output.weight", standalone_head_span.rows, standalone_head_span.cols, standalone_head_span.quant, host_slab + standalone_head_span.offset, raw_buf); !st.ok()) return st;
+    }
+    for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const auto& lo = layers[l];
+        if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_norm.weight", H, host_slab + lo.attn_norm_off, raw_buf); !st.ok()) return st;
+        if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "ffn_norm.weight", H, host_slab + lo.ffn_norm_off, raw_buf); !st.ok()) return st;
+        if (lo.has_q_norm) {
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_q_norm.weight", sp.head_dim, host_slab + lo.q_norm_off, raw_buf); !st.ok()) return st;
+        }
+        if (lo.has_k_norm) {
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_k_norm.weight", sp.head_dim, host_slab + lo.k_norm_off, raw_buf); !st.ok()) return st;
+        }
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_q.weight", lo.W_q.rows, lo.W_q.cols, lo.W_q.quant, host_slab + lo.W_q.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_k.weight", lo.W_k.rows, lo.W_k.cols, lo.W_k.quant, host_slab + lo.W_k.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_v.weight", lo.W_v.rows, lo.W_v.cols, lo.W_v.quant, host_slab + lo.W_v.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_output.weight", lo.W_o.rows, lo.W_o.cols, lo.W_o.quant, host_slab + lo.W_o.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_gate.weight", lo.W_ffn_gate.rows, lo.W_ffn_gate.cols, lo.W_ffn_gate.quant, host_slab + lo.W_ffn_gate.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_up.weight", lo.W_ffn_up.rows, lo.W_ffn_up.cols, lo.W_ffn_up.quant, host_slab + lo.W_ffn_up.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_down.weight", lo.W_ffn_down.rows, lo.W_ffn_down.cols, lo.W_ffn_down.quant, host_slab + lo.W_ffn_down.offset, raw_buf); !st.ok()) return st;
+        if (lo.has_attn_conv) {
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_conv_base", 4u * H, host_slab + lo.attn_conv_base_off, raw_buf); !st.ok()) return st;
+            if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_conv_proj.weight", lo.W_attn_conv_proj.rows, lo.W_attn_conv_proj.cols, lo.W_attn_conv_proj.quant, host_slab + lo.W_attn_conv_proj.offset, raw_buf); !st.ok()) return st;
+        }
+        if (lo.has_ffn_conv) {
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "ffn_conv_base", 4u * H, host_slab + lo.ffn_conv_base_off, raw_buf); !st.ok()) return st;
+            if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_conv_proj.weight", lo.W_ffn_conv_proj.rows, lo.W_ffn_conv_proj.cols, lo.W_ffn_conv_proj.quant, host_slab + lo.W_ffn_conv_proj.offset, raw_buf); !st.ok()) return st;
+        }
+    }
+
+    auto push_scale = [&](const SpanDesc& ts) {
+        if (!ts.present) {
+            out.span_fp8_scales.push_back(1.0f);
+            return;
+        }
+        const uint64_t bytes = kernels::repacked_matrix_bytes(ts.quant, ts.rows, ts.cols);
+        out.span_fp8_scales.push_back(kernels::compute_tile32x256_fp8_w_scale(
+            ts.quant, std::span<const uint8_t>(host_slab + ts.offset, static_cast<size_t>(bytes)), ts.rows, ts.cols));
+    };
+    if (!host_fc_weight) {
+        push_scale(fc_span);
+    }
+    push_scale(selector_hidden_span);
+    push_scale(standalone_embd_span);
+    push_scale(standalone_head_span);
+    for (const auto& lo : layers) {
+        push_scale(lo.W_q);
+        push_scale(lo.W_k);
+        push_scale(lo.W_v);
+        push_scale(lo.W_o);
+        push_scale(lo.W_ffn_gate);
+        push_scale(lo.W_ffn_up);
+        push_scale(lo.W_ffn_down);
+        push_scale(lo.W_attn_conv_proj);
+        push_scale(lo.W_ffn_conv_proj);
+    }
+
+    if (sp.has_selector) {
+        const auto* pi = gguf.find_tensor("selector_predecessor.weight");
+        const auto* si = gguf.find_tensor("selector_successor.weight");
+        if (pi == nullptr || si == nullptr) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2: missing selector codebook tensor");
+        }
+        const bool force_bf16 =
+            (pi->quant_type != si->quant_type) ||
+            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16);
+        bool pred_bf16 = true;
+        bool succ_bf16 = true;
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *pi, force_bf16, pred_bf16, out.pred_codebook_bytes, raw_buf); !st.ok()) {
+            return st;
+        }
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *si, force_bf16, succ_bf16, out.succ_codebook_bytes, raw_buf); !st.ok()) {
+            return st;
+        }
+        if (out.pred_codebook_bytes.size() != out.succ_codebook_bytes.size() || pred_bf16 != succ_bf16) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "DFlash2: selector predecessor/successor codebook size or dtype mismatch");
+        }
+        out.codebook_is_bf16 = pred_bf16;
+    }
+
+    out.valid = true;
+    return out;
 #endif
 }
 
@@ -1472,16 +1804,99 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     workspace_slab_bytes_ = 0u;
     bind_workspace_pointers(nullptr);
 
-    // 3. Repack all weights into pinned host staging shadow (used for H2D + --spec-prefill-evict!)
+    // 3. Repack all weights into pinned host staging shadow (or copy directly from preloaded host bundle!)
     auto shadow_res = runtime::HipPinnedBuffer::allocate(static_cast<size_t>(weights_slab_bytes_));
     if (!shadow_res.ok()) {
         return shadow_res.status();
     }
     runtime::HipPinnedBuffer staging_shadow = std::move(shadow_res.value());
     auto* host_slab = staging_shadow.host_as<uint8_t>();
+
+    const bool use_host_preload =
+        (cfg_.host_preload != nullptr) &&
+        cfg_.host_preload->valid &&
+        (cfg_.host_preload->draft_path == cfg_.draft_path) &&
+        (cfg_.host_preload->host_fc_weight == host_fc_active_) &&
+        (cfg_.host_preload->weights_slab_bytes == weights_slab_bytes_) &&
+        (cfg_.host_preload->weights_slab.size() == static_cast<size_t>(weights_slab_bytes_)) &&
+        (!host_fc_active_ || cfg_.host_preload->fc_weight_host.size() == static_cast<size_t>(fc_weight_bytes_)) &&
+        (cfg_.host_preload->has_selector == spec_.has_selector);
+
+    if (use_host_preload) {
+        const auto& pre = *cfg_.host_preload;
+        std::memcpy(host_slab, pre.weights_slab.data(), static_cast<size_t>(weights_slab_bytes_));
+        if (host_fc_active_) {
+            auto fc_pin = runtime::HipPinnedBuffer::allocate(
+                static_cast<size_t>(fc_weight_bytes_), runtime::kDefaultPinnedMallocFlags);
+            if (!fc_pin.ok()) {
+                return fc_pin.status();
+            }
+            fc_weight_pinned_ = std::move(fc_pin.value());
+            std::memcpy(fc_weight_pinned_.host_ptr(), pre.fc_weight_host.data(), static_cast<size_t>(fc_weight_bytes_));
+            W_fc_host_mapped_ = kernels::WeightTensor::make_repacked(
+                fc_weight_pinned_.device_ptr(), H, n_taps * H, host_fc_quant);
+            W_fc_host_mapped_.fp8_w_scale = pre.host_fc_fp8_scale;
+            if (cfg_.fc_stage_vram_ptr != nullptr && cfg_.fc_stage_vram_bytes >= fc_weight_bytes_) {
+                W_fc_staged_ = kernels::WeightTensor::make_repacked(
+                    cfg_.fc_stage_vram_ptr, H, n_taps * H, host_fc_quant);
+                W_fc_staged_.fp8_w_scale = pre.host_fc_fp8_scale;
+            }
+        }
+        size_t sc_i = 0u;
+        auto apply_scale = [&](TensorSpan& ts) noexcept {
+            if (sc_i < pre.span_fp8_scales.size()) {
+                if (ts.present) {
+                    ts.fp8_w_scale = pre.span_fp8_scales[sc_i];
+                }
+                ++sc_i;
+            }
+        };
+        if (!host_fc_active_) {
+            apply_scale(fc_span_);
+        }
+        apply_scale(selector_hidden_span_);
+        apply_scale(standalone_embd_span_);
+        apply_scale(standalone_head_span_);
+        for (auto& lo : layer_layouts_) {
+            apply_scale(lo.W_q);
+            apply_scale(lo.W_k);
+            apply_scale(lo.W_v);
+            apply_scale(lo.W_o);
+            apply_scale(lo.W_ffn_gate);
+            apply_scale(lo.W_ffn_up);
+            apply_scale(lo.W_ffn_down);
+            apply_scale(lo.W_attn_conv_proj);
+            apply_scale(lo.W_ffn_conv_proj);
+        }
+
+        if (spec_.has_selector) {
+            codebook_is_bf16_     = pre.codebook_is_bf16;
+            const size_t cb_bytes = pre.pred_codebook_bytes.size();
+            if (cfg_.selector_codebooks_in_vram) {
+                auto pb = runtime::HipDeviceBuffer::allocate(cb_bytes, cfg_.device_id);
+                auto sb = runtime::HipDeviceBuffer::allocate(cb_bytes, cfg_.device_id);
+                if (!pb.ok()) return pb.status();
+                if (!sb.ok()) return sb.status();
+                if (auto st = pb.value().copy_from_host(pre.pred_codebook_bytes.data(), cb_bytes); !st.ok()) return st;
+                if (auto st = sb.value().copy_from_host(pre.succ_codebook_bytes.data(), cb_bytes); !st.ok()) return st;
+                pred_codebook_vram_ = std::move(pb.value());
+                succ_codebook_vram_ = std::move(sb.value());
+            } else {
+                auto pp   = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
+                auto sp_b = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
+                if (!pp.ok()) return pp.status();
+                if (!sp_b.ok()) return sp_b.status();
+                std::memcpy(pp.value().host_ptr(), pre.pred_codebook_bytes.data(), cb_bytes);
+                std::memcpy(sp_b.value().host_ptr(), pre.succ_codebook_bytes.data(), cb_bytes);
+                pred_codebook_pinned_ = std::move(pp.value());
+                succ_codebook_pinned_ = std::move(sp_b.value());
+            }
+        }
+    } else {
     std::memset(host_slab, 0, static_cast<size_t>(weights_slab_bytes_));
 
-    std::vector<uint8_t> raw_buf;
+    core::DirectShardReader shard_reader(collect_shard_paths(gguf));
+    core::AlignedReadBuffer raw_buf;
     if (host_fc_active_) {
         auto fc_pin = runtime::HipPinnedBuffer::allocate(
             static_cast<size_t>(fc_weight_bytes_), runtime::kDefaultPinnedMallocFlags);
@@ -1490,7 +1905,7 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
         }
         fc_weight_pinned_ = std::move(fc_pin.value());
         if (auto st = repack_matrix_into_host_slab(
-                gguf, io, "fc.weight", H, n_taps * H, host_fc_quant,
+                gguf, shard_reader, "fc.weight", H, n_taps * H, host_fc_quant,
                 fc_weight_pinned_.host_as<uint8_t>(), raw_buf); !st.ok()) {
             return st;
         }
@@ -1509,45 +1924,45 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
             W_fc_staged_.fp8_w_scale = fc_fp8_scale;
         }
     } else {
-        if (auto st = repack_matrix_into_host_slab(gguf, io, "fc.weight", fc_span_.rows, fc_span_.cols, fc_span_.quant, host_slab + fc_span_.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "fc.weight", fc_span_.rows, fc_span_.cols, fc_span_.quant, host_slab + fc_span_.offset, raw_buf); !st.ok()) return st;
     }
-    if (auto st = load_norm_into_host_slab(gguf, io, "enc.output_norm.weight", H, host_slab + enc_output_norm_off_, raw_buf); !st.ok()) return st;
-    if (auto st = load_norm_into_host_slab(gguf, io, "output_norm.weight", H, host_slab + output_norm_off_, raw_buf); !st.ok()) return st;
+    if (auto st = load_norm_into_host_slab(gguf, shard_reader, "enc.output_norm.weight", H, host_slab + enc_output_norm_off_, raw_buf); !st.ok()) return st;
+    if (auto st = load_norm_into_host_slab(gguf, shard_reader, "output_norm.weight", H, host_slab + output_norm_off_, raw_buf); !st.ok()) return st;
     if (selector_hidden_span_.present) {
-        if (auto st = repack_matrix_into_host_slab(gguf, io, "selector_hidden.weight", selector_hidden_span_.rows, selector_hidden_span_.cols, selector_hidden_span_.quant, host_slab + selector_hidden_span_.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "selector_hidden.weight", selector_hidden_span_.rows, selector_hidden_span_.cols, selector_hidden_span_.quant, host_slab + selector_hidden_span_.offset, raw_buf); !st.ok()) return st;
     }
     if (standalone_embd_span_.present) {
-        if (auto st = repack_matrix_into_host_slab(gguf, io, "token_embd.weight", standalone_embd_span_.rows, standalone_embd_span_.cols, standalone_embd_span_.quant, host_slab + standalone_embd_span_.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "token_embd.weight", standalone_embd_span_.rows, standalone_embd_span_.cols, standalone_embd_span_.quant, host_slab + standalone_embd_span_.offset, raw_buf); !st.ok()) return st;
     }
     if (standalone_head_span_.present) {
-        if (auto st = repack_matrix_into_host_slab(gguf, io, "output.weight", standalone_head_span_.rows, standalone_head_span_.cols, standalone_head_span_.quant, host_slab + standalone_head_span_.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, "output.weight", standalone_head_span_.rows, standalone_head_span_.cols, standalone_head_span_.quant, host_slab + standalone_head_span_.offset, raw_buf); !st.ok()) return st;
     }
 
     for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const auto& lo = layer_layouts_[l];
-        if (auto st = load_norm_into_host_slab(gguf, io, p + "attn_norm.weight", H, host_slab + lo.attn_norm_off, raw_buf); !st.ok()) return st;
-        if (auto st = load_norm_into_host_slab(gguf, io, p + "ffn_norm.weight", H, host_slab + lo.ffn_norm_off, raw_buf); !st.ok()) return st;
+        if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_norm.weight", H, host_slab + lo.attn_norm_off, raw_buf); !st.ok()) return st;
+        if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "ffn_norm.weight", H, host_slab + lo.ffn_norm_off, raw_buf); !st.ok()) return st;
         if (lo.has_q_norm) {
-            if (auto st = load_norm_into_host_slab(gguf, io, p + "attn_q_norm.weight", spec_.head_dim, host_slab + lo.q_norm_off, raw_buf); !st.ok()) return st;
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_q_norm.weight", spec_.head_dim, host_slab + lo.q_norm_off, raw_buf); !st.ok()) return st;
         }
         if (lo.has_k_norm) {
-            if (auto st = load_norm_into_host_slab(gguf, io, p + "attn_k_norm.weight", spec_.head_dim, host_slab + lo.k_norm_off, raw_buf); !st.ok()) return st;
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_k_norm.weight", spec_.head_dim, host_slab + lo.k_norm_off, raw_buf); !st.ok()) return st;
         }
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "attn_q.weight", lo.W_q.rows, lo.W_q.cols, lo.W_q.quant, host_slab + lo.W_q.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "attn_k.weight", lo.W_k.rows, lo.W_k.cols, lo.W_k.quant, host_slab + lo.W_k.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "attn_v.weight", lo.W_v.rows, lo.W_v.cols, lo.W_v.quant, host_slab + lo.W_v.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "attn_output.weight", lo.W_o.rows, lo.W_o.cols, lo.W_o.quant, host_slab + lo.W_o.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "ffn_gate.weight", lo.W_ffn_gate.rows, lo.W_ffn_gate.cols, lo.W_ffn_gate.quant, host_slab + lo.W_ffn_gate.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "ffn_up.weight", lo.W_ffn_up.rows, lo.W_ffn_up.cols, lo.W_ffn_up.quant, host_slab + lo.W_ffn_up.offset, raw_buf); !st.ok()) return st;
-        if (auto st = repack_matrix_into_host_slab(gguf, io, p + "ffn_down.weight", lo.W_ffn_down.rows, lo.W_ffn_down.cols, lo.W_ffn_down.quant, host_slab + lo.W_ffn_down.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_q.weight", lo.W_q.rows, lo.W_q.cols, lo.W_q.quant, host_slab + lo.W_q.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_k.weight", lo.W_k.rows, lo.W_k.cols, lo.W_k.quant, host_slab + lo.W_k.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_v.weight", lo.W_v.rows, lo.W_v.cols, lo.W_v.quant, host_slab + lo.W_v.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_output.weight", lo.W_o.rows, lo.W_o.cols, lo.W_o.quant, host_slab + lo.W_o.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_gate.weight", lo.W_ffn_gate.rows, lo.W_ffn_gate.cols, lo.W_ffn_gate.quant, host_slab + lo.W_ffn_gate.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_up.weight", lo.W_ffn_up.rows, lo.W_ffn_up.cols, lo.W_ffn_up.quant, host_slab + lo.W_ffn_up.offset, raw_buf); !st.ok()) return st;
+        if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_down.weight", lo.W_ffn_down.rows, lo.W_ffn_down.cols, lo.W_ffn_down.quant, host_slab + lo.W_ffn_down.offset, raw_buf); !st.ok()) return st;
         if (lo.has_attn_conv) {
-            if (auto st = load_norm_into_host_slab(gguf, io, p + "attn_conv_base", 4u * H, host_slab + lo.attn_conv_base_off, raw_buf); !st.ok()) return st;
-            if (auto st = repack_matrix_into_host_slab(gguf, io, p + "attn_conv_proj.weight", lo.W_attn_conv_proj.rows, lo.W_attn_conv_proj.cols, lo.W_attn_conv_proj.quant, host_slab + lo.W_attn_conv_proj.offset, raw_buf); !st.ok()) return st;
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "attn_conv_base", 4u * H, host_slab + lo.attn_conv_base_off, raw_buf); !st.ok()) return st;
+            if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "attn_conv_proj.weight", lo.W_attn_conv_proj.rows, lo.W_attn_conv_proj.cols, lo.W_attn_conv_proj.quant, host_slab + lo.W_attn_conv_proj.offset, raw_buf); !st.ok()) return st;
         }
         if (lo.has_ffn_conv) {
-            if (auto st = load_norm_into_host_slab(gguf, io, p + "ffn_conv_base", 4u * H, host_slab + lo.ffn_conv_base_off, raw_buf); !st.ok()) return st;
-            if (auto st = repack_matrix_into_host_slab(gguf, io, p + "ffn_conv_proj.weight", lo.W_ffn_conv_proj.rows, lo.W_ffn_conv_proj.cols, lo.W_ffn_conv_proj.quant, host_slab + lo.W_ffn_conv_proj.offset, raw_buf); !st.ok()) return st;
+            if (auto st = load_norm_into_host_slab(gguf, shard_reader, p + "ffn_conv_base", 4u * H, host_slab + lo.ffn_conv_base_off, raw_buf); !st.ok()) return st;
+            if (auto st = repack_matrix_into_host_slab(gguf, shard_reader, p + "ffn_conv_proj.weight", lo.W_ffn_conv_proj.rows, lo.W_ffn_conv_proj.cols, lo.W_ffn_conv_proj.quant, host_slab + lo.W_ffn_conv_proj.offset, raw_buf); !st.ok()) return st;
         }
     }
 
@@ -1590,10 +2005,10 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
         bool succ_bf16 = true;
         std::vector<uint8_t> pred_bytes;
         std::vector<uint8_t> succ_bytes;
-        if (auto st = load_selector_codebook_bytes(gguf, io, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
             return st;
         }
-        if (auto st = load_selector_codebook_bytes(gguf, io, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
             return st;
         }
         if (pred_bytes.size() != succ_bytes.size() || pred_bf16 != succ_bf16) {
@@ -1624,6 +2039,7 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
             succ_codebook_pinned_ = std::move(sp_b.value());
         }
     }
+    } // !use_host_preload
 
     // 5. Lease weights + workspace from target's VramArena::DynamicPool (or private owned_arena_)
     if (cfg_.vram_arena != nullptr) {
@@ -2150,8 +2566,10 @@ core::Status DFlash2Drafter::load_tp_sharded(
         staging_shadows[r] = std::move(sh.value());
     }
 
-    std::vector<uint8_t> raw_buf;
-    std::vector<uint8_t> slice_buf;
+    (void)io;
+    core::DirectShardReader shard_reader(collect_shard_paths(gguf));
+    core::AlignedReadBuffer raw_buf;
+    std::vector<uint8_t>    slice_buf;
 
     auto read_and_broadcast_norm = [&](std::string_view name, uint32_t expected_len,
                                        auto off_fn) -> core::Status {
@@ -2159,9 +2577,10 @@ core::Status DFlash2Drafter::load_tp_sharded(
         if (info == nullptr) {
             return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2 missing norm: " + std::string(name));
         }
-        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+        if (!view_res.ok()) return view_res.status();
         std::vector<float> f32(expected_len, 0.0f);
-        if (auto st = decode_norm_bytes_to_f32(*info, raw_buf, expected_len, f32.data()); !st.ok()) return st;
+        if (auto st = decode_norm_bytes_to_f32(*info, view_res.value(), expected_len, f32.data()); !st.ok()) return st;
         for (uint32_t r = 0u; r < world_size; ++r) {
             uint8_t* dst = staging_shadows[r].host_as<uint8_t>() + off_fn(tp_ranks_[r]);
             std::memcpy(dst, f32.data(), static_cast<size_t>(expected_len) * sizeof(float));
@@ -2172,12 +2591,13 @@ core::Status DFlash2Drafter::load_tp_sharded(
     // fc.weight (col-sharded across n_taps * H)
     {
         const auto* info = gguf.find_tensor("fc.weight");
-        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+        if (!view_res.ok()) return view_res.status();
         const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
         for (uint32_t r = 0u; r < world_size; ++r) {
             auto& rk = tp_ranks_[r];
             if (auto st = repack_col_slice_into_host_slab(
-                    raw_buf, H, static_cast<uint32_t>(rk.fc_col_shard.start),
+                    view_res.value(), H, static_cast<uint32_t>(rk.fc_col_shard.start),
                     static_cast<uint32_t>(rk.fc_col_shard.end), n_taps * H, src_q,
                     staging_shadows[r].host_as<uint8_t>() + rk.fc_span.offset, slice_buf); !st.ok()) {
                 return st;
@@ -2192,7 +2612,7 @@ core::Status DFlash2Drafter::load_tp_sharded(
     if (tp_ranks_[0].selector_hidden_span.present) {
         auto& r0 = tp_ranks_[0];
         if (auto st = repack_matrix_into_host_slab(
-                gguf, io, "selector_hidden.weight",
+                gguf, shard_reader, "selector_hidden.weight",
                 r0.selector_hidden_span.rows, r0.selector_hidden_span.cols, r0.selector_hidden_span.quant,
                 staging_shadows[0].host_as<uint8_t>() + r0.selector_hidden_span.offset, raw_buf); !st.ok()) {
             return st;
@@ -2200,11 +2620,12 @@ core::Status DFlash2Drafter::load_tp_sharded(
     }
     if (spec_.has_standalone_embd) {
         const auto* info = gguf.find_tensor("token_embd.weight");
-        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+        if (!view_res.ok()) return view_res.status();
         for (uint32_t r = 0u; r < world_size; ++r) {
             const auto& spn = tp_ranks_[r].standalone_embd_span;
             if (auto st = repack_row_slice_into_host_slab(
-                    raw_buf, 0u, spn.rows, spn.cols, spn.quant,
+                    view_res.value(), 0u, spn.rows, spn.cols, spn.quant,
                     staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
                 return st;
             }
@@ -2212,12 +2633,13 @@ core::Status DFlash2Drafter::load_tp_sharded(
     }
     if (spec_.has_standalone_head) {
         const auto* info = gguf.find_tensor("output.weight");
-        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+        if (!view_res.ok()) return view_res.status();
         for (uint32_t r = 0u; r < world_size; ++r) {
             const auto& rk  = tp_ranks_[r];
             const auto& spn = rk.standalone_head_span;
             if (auto st = repack_row_slice_into_host_slab(
-                    raw_buf, static_cast<uint32_t>(rk.standalone_head_shard.start),
+                    view_res.value(), static_cast<uint32_t>(rk.standalone_head_shard.start),
                     static_cast<uint32_t>(rk.standalone_head_shard.end), spn.cols, spn.quant,
                     staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
                 return st;
@@ -2244,12 +2666,13 @@ core::Status DFlash2Drafter::load_tp_sharded(
         // Row-sharded attn_q, attn_k, attn_v
         auto load_row_sharded_layer = [&](const std::string& tname, auto span_fn, auto range_fn) -> core::Status {
             const auto* info = gguf.find_tensor(tname);
-            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+            if (!view_res.ok()) return view_res.status();
             for (uint32_t r = 0u; r < world_size; ++r) {
                 const auto& spn = span_fn(tp_ranks_[r]);
                 const auto  rg  = range_fn(tp_ranks_[r]);
                 if (auto st = repack_row_slice_into_host_slab(
-                        raw_buf, rg.first, rg.second, spn.cols, spn.quant,
+                        view_res.value(), rg.first, rg.second, spn.cols, spn.quant,
                         staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
                     return st;
                 }
@@ -2284,14 +2707,15 @@ core::Status DFlash2Drafter::load_tp_sharded(
         // Col-sharded attn_output
         {
             const auto* info = gguf.find_tensor(p + "attn_output.weight");
-            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+            if (!view_res.ok()) return view_res.status();
             const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
             for (uint32_t r = 0u; r < world_size; ++r) {
                 const auto& rk = tp_ranks_[r];
                 const uint32_t c0 = rk.kv_assign.q_head_start * spec_.head_dim;
                 const uint32_t c1 = (rk.kv_assign.q_head_start + rk.kv_assign.q_head_count) * spec_.head_dim;
                 if (auto st = repack_col_slice_into_host_slab(
-                        raw_buf, H, c0, c1, total_q_dim, src_q,
+                        view_res.value(), H, c0, c1, total_q_dim, src_q,
                         staging_shadows[r].host_as<uint8_t>() + rk.layer_layouts[l].W_o.offset, slice_buf); !st.ok()) {
                     return st;
                 }
@@ -2317,12 +2741,13 @@ core::Status DFlash2Drafter::load_tp_sharded(
                 }); !st.ok()) return st;
         {
             const auto* info = gguf.find_tensor(p + "ffn_down.weight");
-            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            auto view_res = read_gguf_tensor_view(gguf, shard_reader, *info, raw_buf);
+            if (!view_res.ok()) return view_res.status();
             const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
             for (uint32_t r = 0u; r < world_size; ++r) {
                 const auto& rk = tp_ranks_[r];
                 if (auto st = repack_col_slice_into_host_slab(
-                        raw_buf, H, static_cast<uint32_t>(rk.ffn_shard.start),
+                        view_res.value(), H, static_cast<uint32_t>(rk.ffn_shard.start),
                         static_cast<uint32_t>(rk.ffn_shard.end), FFN, src_q,
                         staging_shadows[r].host_as<uint8_t>() + rk.layer_layouts[l].W_ffn_down.offset, slice_buf); !st.ok()) {
                     return st;
@@ -2398,10 +2823,10 @@ core::Status DFlash2Drafter::load_tp_sharded(
         bool succ_bf16 = true;
         std::vector<uint8_t> pred_bytes;
         std::vector<uint8_t> succ_bytes;
-        if (auto st = load_selector_codebook_bytes(gguf, io, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
             return st;
         }
-        if (auto st = load_selector_codebook_bytes(gguf, io, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
+        if (auto st = load_selector_codebook_bytes(gguf, shard_reader, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
             return st;
         }
         if (pred_bytes.size() != succ_bytes.size() || pred_bf16 != succ_bf16) {

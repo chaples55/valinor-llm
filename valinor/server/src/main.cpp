@@ -11,6 +11,7 @@
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/nemotron_h_moe.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1333,37 +1335,120 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
 
     core::RealEnvProvider env;
+    const auto t_bundle_start = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point a,
+                       std::chrono::steady_clock::time_point b) -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
+    };
 
-    // 1. Load clean-room DFA UTF-8 BPE tokenizer & Jinja chat template directly from GGUF
-    auto tok_res = engine::vocab::Tokenizer::load_from_gguf_path(model_path);
-    if (!tok_res.ok()) {
-        (void)core::log_diag_error(
-            "server",
-            "gguf",
-            "Failed reading GGUF model/tokenizer metadata",
-            "path=" + model_path.string() + " error=" + tok_res.status().to_string(),
-            "Verify the GGUF file is complete, readable, and not corrupted (check SHA-256 or re-download).");
-        return tok_res.status();
+    // 1. Load clean-room DFA UTF-8 BPE tokenizer & Jinja chat template asynchronously from GGUF
+    //    so vocab/merge parsing overlaps 100% with GPU enumeration, Autopilot, and weight streaming!
+    struct AsyncTokenizerBundle {
+        core::Status                              status = core::Status::Ok();
+        engine::vocab::Tokenizer                  tokenizer{};
+        std::optional<server::ChatTemplateEngine> chat_template{};
+    };
+    auto tok_future = std::async(
+        std::launch::async,
+        [tok_model_path = model_path]() -> AsyncTokenizerBundle {
+            AsyncTokenizerBundle out{};
+            auto tok_res = engine::vocab::Tokenizer::load_from_gguf_path(tok_model_path);
+            if (!tok_res.ok()) {
+                (void)core::log_diag_error(
+                    "server",
+                    "gguf",
+                    "Failed reading GGUF model/tokenizer metadata",
+                    "path=" + tok_model_path.string() + " error=" + tok_res.status().to_string(),
+                    "Verify the GGUF file is complete, readable, and not corrupted (check SHA-256 or re-download).");
+                out.status = tok_res.status();
+                return out;
+            }
+            out.tokenizer = std::move(tok_res.value());
+            const std::string bos_str =
+                (out.tokenizer.bos_token_id() >= 0)
+                    ? std::string(out.tokenizer.token_text(out.tokenizer.bos_token_id()))
+                    : std::string{};
+            const std::string eos_str =
+                (out.tokenizer.eos_token_id() >= 0)
+                    ? std::string(out.tokenizer.token_text(out.tokenizer.eos_token_id()))
+                    : std::string{};
+            auto tmpl_res = server::ChatTemplateEngine::create(out.tokenizer.chat_template(), bos_str, eos_str);
+            if (!tmpl_res.ok()) {
+                (void)core::log_diag_warn(
+                    "server",
+                    "chat-template",
+                    "GGUF chat_template parse failed; applied ChatML fallback",
+                    "path=" + tok_model_path.string() + " error=" + tmpl_res.status().to_string() + " fallback=ChatML",
+                    "Inspect tokenizer.chat_template in the GGUF if chat formatting differs from expected.");
+                tmpl_res = server::ChatTemplateEngine::create("", bos_str, eos_str);
+            }
+            if (!tmpl_res.ok()) {
+                out.status = tmpl_res.status();
+                return out;
+            }
+            out.chat_template.emplace(std::move(tmpl_res.value()));
+            return out;
+        });
+
+    // 2. Discover HIP GPU(s) in parallel with lightweight GGUF header summary, OS hardware probe,
+    //    and pure-CPU DFlash2 drafter preloading (~545 MiB, completes during HIP driver init so
+    //    it never contends with target model NVMe streaming and eliminates post-load wait!).
+    auto model_summary_future = std::async(
+        std::launch::async,
+        [mp = model_path]() { return core::read_gguf_summary(mp); });
+    struct DraftHeaderPrep {
+        core::Result<core::GgufModelSummary> summary = core::Status::Error(core::ErrorCode::NotFound, "no draft");
+        core::Result<engine::spec::DFlash2Spec> spec = core::Status::Error(core::ErrorCode::NotFound, "no draft");
+        bool     hint_host_fc = false;
+        uint64_t dyn_est_128  = 0u;
+        uint64_t dyn_est_512  = 0u;
+        bool     has_dyn_est  = false;
+    };
+    std::future<DraftHeaderPrep> draft_prep_future;
+    std::future<decltype(core::RealHwProbe{}.probe(env))> hw_probe_future;
+    if (base_opts.valinor_auto) {
+        hw_probe_future = std::async(
+            std::launch::async,
+            []() {
+                core::RealEnvProvider bg_env;
+                core::RealHwProbe     bg_probe;
+                return bg_probe.probe(bg_env);
+            });
     }
-    auto tokenizer = std::move(tok_res.value());
-
-    const std::string bos_str =
-        (tokenizer.bos_token_id() >= 0) ? std::string(tokenizer.token_text(tokenizer.bos_token_id())) : std::string{};
-    const std::string eos_str =
-        (tokenizer.eos_token_id() >= 0) ? std::string(tokenizer.token_text(tokenizer.eos_token_id())) : std::string{};
-    auto tmpl_res = server::ChatTemplateEngine::create(tokenizer.chat_template(), bos_str, eos_str);
-    if (!tmpl_res.ok()) {
-        (void)core::log_diag_warn(
-            "server",
-            "chat-template",
-            "GGUF chat_template parse failed; applied ChatML fallback",
-            "path=" + model_path.string() + " error=" + tmpl_res.status().to_string() + " fallback=ChatML",
-            "Inspect tokenizer.chat_template in the GGUF if chat formatting differs from expected.");
-        tmpl_res = server::ChatTemplateEngine::create("", bos_str, eos_str);
+    std::future<core::Result<engine::spec::DFlash2HostPreload>> dflash_preload_future;
+    if (!draft_path.empty()) {
+        const bool hint_host_fc = base_opts.host_drafter_fc.value_or(
+            env.is_set("VALINOR_HOST_DRAFTER_FC")
+                ? (env.get_int("VALINOR_HOST_DRAFTER_FC", 0) != 0)
+                : false);
+        auto prep_prom = std::make_shared<std::promise<DraftHeaderPrep>>();
+        draft_prep_future = prep_prom->get_future();
+        dflash_preload_future = std::async(
+            std::launch::async,
+            [dp = draft_path, hfc = hint_host_fc, prep_prom = std::move(prep_prom)]() {
+                DraftHeaderPrep prep{};
+                prep.hint_host_fc = hfc;
+                prep.summary      = core::read_gguf_summary(dp);
+                prep.spec         = engine::spec::read_dflash2_spec(dp);
+                if (prep.spec.ok()) {
+                    auto d128 = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
+                        dp, 1u, false, hfc, 128u);
+                    auto d512 = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
+                        dp, 1u, false, hfc, 512u);
+                    if (d128.ok() && d512.ok()) {
+                        prep.dyn_est_128 = d128.value();
+                        prep.dyn_est_512 = d512.value();
+                        prep.has_dyn_est = true;
+                    }
+                }
+                prep_prom->set_value(std::move(prep));
+                return engine::spec::preload_dflash2_host(dp, hfc);
+            });
     }
 
-    // 2. Discover HIP GPU(s) & optionally consult Autopilot
     auto devs = engine::runtime::query_hip_device_info();
+    const auto t_after_hip = std::chrono::steady_clock::now();
     if (!devs.ok()) {
         (void)core::log_diag_error(
             "server",
@@ -1480,7 +1565,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         env.is_set("VALINOR_CACHE_DISK") ? std::max<int64_t>(0, env.get_int("VALINOR_CACHE_DISK", 16384)) : 16384);
     std::optional<core::AutopilotPlan> active_plan;
     std::vector<core::GpuDeviceInfo>   probed_gpus;
-    auto model_summary_res = core::read_gguf_summary(model_path);
+    auto model_summary_res = model_summary_future.get();
 
     bool env_tp_auto = false;
     if (!has_explicit_tp) {
@@ -1495,9 +1580,14 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         }
     }
 
+    std::optional<DraftHeaderPrep> draft_prep;
+    if (draft_prep_future.valid()) {
+        draft_prep.emplace(draft_prep_future.get());
+    }
     if (base_opts.valinor_auto) {
-        core::RealHwProbe probe;
-        auto hw_res = probe.probe(env);
+        auto hw_res = hw_probe_future.valid()
+            ? hw_probe_future.get()
+            : core::RealHwProbe{}.probe(env);
         if (hw_res.ok() && model_summary_res.ok()) {
             probed_gpus = hw_res.value().gpus;
             core::AutopilotInput inp{};
@@ -1521,7 +1611,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             }
             inp.config_dir = base_opts.config_dir.empty() ? core::default_config_dir(env) : base_opts.config_dir;
             if (!draft_path.empty()) {
-                if (auto dr = core::read_gguf_summary(draft_path); dr.ok()) {
+                if (draft_prep.has_value() && draft_prep->summary.ok()) {
+                    inp.drafter = draft_prep->summary.value();
+                } else if (auto dr = core::read_gguf_summary(draft_path); dr.ok()) {
                     inp.drafter = std::move(dr.value());
                 }
             }
@@ -1683,7 +1775,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
 
     // 3. Create & load model runner
-    auto runner_res = engine::ModelRegistry::global().create_for_gguf(model_path);
+    auto runner_res = model_summary_res.ok()
+        ? engine::ModelRegistry::global().create_for_architecture(model_summary_res.value().architecture)
+        : engine::ModelRegistry::global().create_for_gguf(model_path);
     if (!runner_res.ok()) {
         (void)core::log_diag_error(
             "server",
@@ -1884,7 +1978,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     uint64_t drafter_dyn_bytes = 0u;
     bool     use_tp_draft_shard = false;
     if (!draft_path.empty()) {
-        auto dspec = engine::spec::read_dflash2_spec(draft_path);
+        auto dspec = (draft_prep.has_value() && draft_prep->spec.ok())
+            ? draft_prep->spec
+            : engine::spec::read_dflash2_spec(draft_path);
         if (!dspec.ok()) {
             (void)core::log_diag_error(
                 "server",
@@ -1916,13 +2012,20 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     lcfg.world.world_size, dspec.value().n_layers);
             }
         }
-        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
-            draft_path, lcfg.world.world_size, use_tp_draft_shard,
-            eff_host_drafter_fc, draft_max_ingest);
-        if (!dyn_est.ok()) {
-            return dyn_est.status();
+        if (draft_prep.has_value() && draft_prep->has_dyn_est &&
+            lcfg.world.world_size == 1u && !use_tp_draft_shard &&
+            eff_host_drafter_fc == draft_prep->hint_host_fc &&
+            (draft_max_ingest == 128u || draft_max_ingest == 512u)) {
+            drafter_dyn_bytes = (draft_max_ingest == 128u) ? draft_prep->dyn_est_128 : draft_prep->dyn_est_512;
+        } else {
+            auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
+                draft_path, lcfg.world.world_size, use_tp_draft_shard,
+                eff_host_drafter_fc, draft_max_ingest);
+            if (!dyn_est.ok()) {
+                return dyn_est.status();
+            }
+            drafter_dyn_bytes = dyn_est.value();
         }
-        drafter_dyn_bytes = dyn_est.value();
     }
     uint64_t staging_2slot_bytes = 0u;
     if (lcfg.overflow_ffn_layers > 0u) {
@@ -2141,9 +2244,11 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         lora_hook      = std::move(lh);
     }
 
+    const auto t_before_runner = std::chrono::steady_clock::now();
     if (auto st = runner->load(lcfg); !st.ok()) {
         return st;
     }
+    const auto t_after_runner = std::chrono::steady_clock::now();
 
     // 3a-post. Finalize LoRA architecture check against loaded runner spec (M8) and upload
     //          per-rank TP-sharded LoRA weights using the runner's exact shard layout (C1).
@@ -2289,6 +2394,16 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 }
             }
 #endif
+            std::optional<engine::spec::DFlash2HostPreload> dflash_preloaded;
+            const auto t_before_df_wait = std::chrono::steady_clock::now();
+            if (dflash_preload_future.valid()) {
+                auto pre_res = dflash_preload_future.get();
+                if (pre_res.ok()) {
+                    dflash_preloaded.emplace(std::move(pre_res.value()));
+                    dcfg.host_preload = &(*dflash_preloaded);
+                }
+            }
+            const auto t_before_df_load = std::chrono::steady_clock::now();
             if (auto st = df->load(dcfg); !st.ok()) {
                 (void)core::log_diag_error(
                     "server",
@@ -2298,6 +2413,18 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     "Verify the drafter GGUF matches the target model and VRAM budget, or omit -md.");
                 return st;
             }
+            const auto t_after_df_load = std::chrono::steady_clock::now();
+            (void)core::log_diag_info(
+                "server",
+                "startup",
+                "Model bundle startup phase timings",
+                "hip_init_ms=" + std::to_string(ms_since(t_bundle_start, t_after_hip)) +
+                    " plan_ms=" + std::to_string(ms_since(t_after_hip, t_before_runner)) +
+                    " runner_ms=" + std::to_string(ms_since(t_before_runner, t_after_runner)) +
+                    " dflash_wait_ms=" + std::to_string(ms_since(t_before_df_wait, t_before_df_load)) +
+                    " dflash_load_ms=" + std::to_string(ms_since(t_before_df_load, t_after_df_load)) +
+                    " total_bundle_ms=" + std::to_string(ms_since(t_bundle_start, t_after_df_load)),
+                "No action required; startup latency telemetry.");
             if ((lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) && runner->rank_arena_ptr(0u) != nullptr) {
                 const auto& vt = runner->rank_arena_ptr(0u)->telemetry();
                 const auto  ds = df->stats();
@@ -2367,6 +2494,11 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         out_meta->resolved_cache_disk_mib = resolved_cache_disk_mib;
     }
 
+    auto tok_bundle = tok_future.get();
+    if (!tok_bundle.status.ok()) {
+        return tok_bundle.status;
+    }
+
     server::LoadedModelBundle bundle{};
     bundle.model_id          = runner->spec().model_name.empty() ? model_path.stem().string() : runner->spec().model_name;
     bundle.model_path        = model_path.string();
@@ -2379,8 +2511,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     bundle.vision_encoder    = std::move(vision_encoder);
     bundle.aux_owner         = std::move(aux_owners);
     bundle.drafter           = std::move(active_drafter);
-    bundle.tokenizer         = std::move(tokenizer);
-    bundle.chat_template     = std::move(tmpl_res.value());
+    bundle.tokenizer         = std::move(tok_bundle.tokenizer);
+    bundle.chat_template     = std::move(*tok_bundle.chat_template);
     return bundle;
 }
 

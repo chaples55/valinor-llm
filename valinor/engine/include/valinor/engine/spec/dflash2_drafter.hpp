@@ -176,6 +176,28 @@ struct DFlash2TpRankConfig {
     std::vector<const void*>  header_tap_bufs_dev;
 };
 
+// Pure-CPU pre-repacked host weight bundle (zero HIP calls!) allowing servers to overlap
+// DFlash2 disk reads + tile repacking + selector codebook decoding with target model loading.
+struct DFlash2HostPreload {
+    std::filesystem::path draft_path;
+    bool                  host_fc_weight     = false;
+    uint64_t              weights_slab_bytes = 0u;
+    uint64_t              fc_weight_bytes    = 0u;
+    float                 host_fc_fp8_scale  = 1.0f;
+    std::vector<uint8_t>  weights_slab;
+    std::vector<uint8_t>  fc_weight_host;
+    bool                  has_selector       = false;
+    bool                  codebook_is_bf16   = true;
+    std::vector<uint8_t>  pred_codebook_bytes;
+    std::vector<uint8_t>  succ_codebook_bytes;
+    std::vector<float>    span_fp8_scales;
+    bool                  valid              = false;
+};
+
+[[nodiscard]] core::Result<DFlash2HostPreload> preload_dflash2_host(
+    const std::filesystem::path& draft_path,
+    bool host_fc_weight = false);
+
 struct DFlash2LoadConfig {
     std::filesystem::path   draft_path;
     int                     device_id                  = 0;
@@ -198,6 +220,7 @@ struct DFlash2LoadConfig {
     kernels::RopeMode       rope_mode                  = kernels::RopeMode::NeoX;
     bool                    apply_embed_norm           = false;
     std::vector<int32_t>    draft_to_target_vocab;                // Optional compact draft-vocab ID mapping
+    const DFlash2HostPreload* host_preload             = nullptr; // Optional pure-CPU pre-repacked host bundle
 };
 
 struct DFlash2Stats {

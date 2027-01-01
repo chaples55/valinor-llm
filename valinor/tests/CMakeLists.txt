@@ -6,6 +6,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_executable(valinor-test-unit
     unit/test_main.cpp
     unit/test_log_result_fault.cpp
+    unit/test_shard_reader.cpp
     unit/test_gguf.cpp
     unit/test_hw_probe.cpp
     unit/test_calibration.cpp

@@ -3,6 +3,7 @@ add_library(valinor_core STATIC
     src/diagnostics.cpp
     src/fault_injector.cpp
     src/sys_interfaces.cpp
+    src/shard_reader.cpp
     src/sha256.cpp
     src/gguf.cpp
     src/hw_probe.cpp

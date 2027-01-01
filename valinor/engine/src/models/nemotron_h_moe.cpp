@@ -4,6 +4,7 @@
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/sha256.hpp"
+#include "valinor/core/shard_reader.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
@@ -18,31 +19,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 #include <hip/hip_runtime.h>
@@ -117,287 +108,366 @@ std::string make_layer_name(uint32_t layer_idx, std::string_view suffix) {
     return "blk." + std::to_string(layer_idx) + "." + std::string(suffix);
 }
 
-// Persistent OS-level per-shard reader used during model load:
-// - Windows: Win32 CreateFileW(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN) + 16 MiB
-//   page-aligned ReadFile bounce buffer (~4 GB/s direct NVMe DMA vs ~350 MB/s std::ifstream,
-//   zero OS file-cache bloat / pagefile pressure; falls back seamlessly to FILE_FLAG_SEQUENTIAL_SCAN
-//   if unbuffered I/O is unsupported on a virtual/network volume).
-// - Linux/POSIX: persistent O_RDONLY fd + pread() with POSIX_FADV_SEQUENTIAL (zero filebuf copy).
-class ShardStreamReader {
+// Persistent RAII worker thread pool scoped to model load() — eliminates repeated
+// std::thread spawn/join overhead across 46 MoE tensors and large dense matrices.
+class LoadWorkerPool {
 public:
-    explicit ShardStreamReader(const core::GgufShardedModel& gguf)
-        : paths_(gguf.shards.size()) {
-        for (size_t i = 0u; i < gguf.shards.size(); ++i) {
-            paths_[i] = gguf.shards[i].path;
+    explicit LoadWorkerPool(uint32_t total_workers)
+        : total_workers_(std::max<uint32_t>(1u, total_workers)) {
+        if (total_workers_ <= 1u) {
+            return;
         }
-#if defined(_WIN32)
-        handles_.assign(gguf.shards.size(), INVALID_HANDLE_VALUE);
-        unbuffered_.assign(gguf.shards.size(), false);
-        bounce_buf_ = static_cast<uint8_t*>(
-            VirtualAlloc(nullptr, kChunkBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-#else
-        fds_.assign(gguf.shards.size(), -1);
-#endif
+        const uint32_t bg = total_workers_ - 1u;
+        threads_.reserve(bg);
+        for (uint32_t i = 0u; i < bg; ++i) {
+            threads_.emplace_back([this]() { worker_loop(); });
+        }
     }
 
-    ~ShardStreamReader() {
-#if defined(_WIN32)
-        for (HANDLE h : handles_) {
-            if (h != INVALID_HANDLE_VALUE) {
-                CloseHandle(h);
+    ~LoadWorkerPool() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& th : threads_) {
+            if (th.joinable()) {
+                th.join();
             }
         }
-        if (bounce_buf_ != nullptr) {
-            VirtualFree(bounce_buf_, 0, MEM_RELEASE);
-            bounce_buf_ = nullptr;
-        }
-#else
-        for (int fd : fds_) {
-            if (fd >= 0) {
-                ::close(fd);
-            }
-        }
-#endif
     }
 
-    ShardStreamReader(const ShardStreamReader&)            = delete;
-    ShardStreamReader& operator=(const ShardStreamReader&) = delete;
+    LoadWorkerPool(const LoadWorkerPool&)            = delete;
+    LoadWorkerPool& operator=(const LoadWorkerPool&) = delete;
 
-    core::Status read_range_into(
-        uint32_t shard_index,
-        uint64_t offset,
-        size_t size,
-        std::vector<uint8_t>& out) {
-        if (auto fault = core::FaultInjector::instance().check(core::kFaultIoReadFail); !fault.ok()) {
-            return fault;
+    [[nodiscard]] uint32_t worker_count() const noexcept { return total_workers_; }
+
+    template <typename Fn>
+    void parallel_for(uint32_t n_tasks, Fn&& fn) {
+        if (n_tasks == 0u) {
+            return;
         }
-        if (shard_index >= paths_.size()) {
-            return core::Status::Error(core::ErrorCode::CorruptFormat, "ShardStreamReader: shard_index out of range");
+        if (total_workers_ <= 1u || n_tasks == 1u) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) {
+                fn(i);
+            }
+            return;
         }
-        out.resize(size);
-        if (size == 0u) {
-            return core::Status::Ok();
+        std::function<void(uint32_t)> task_fn(fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_fn_     = &task_fn;
+            active_count_  = n_tasks;
+            next_idx_.store(0u, std::memory_order_relaxed);
+            active_helpers_ = static_cast<uint32_t>(threads_.size());
+            ++generation_;
         }
-#if defined(_WIN32)
-        HANDLE& h = handles_[shard_index];
-        if (h == INVALID_HANDLE_VALUE) {
-            const std::wstring wpath = paths_[shard_index].wstring();
-            if (bounce_buf_ != nullptr) {
-                h = CreateFileW(
-                    wpath.c_str(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
-                    nullptr);
-                if (h != INVALID_HANDLE_VALUE) {
-                    unbuffered_[shard_index] = true;
-                }
+        cv_work_.notify_all();
+
+        // Calling thread participates in work-stealing alongside background helpers
+        for (;;) {
+            const uint32_t idx = next_idx_.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= n_tasks) {
+                break;
             }
-            if (h == INVALID_HANDLE_VALUE) {
-                h = CreateFileW(
-                    wpath.c_str(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    FILE_FLAG_SEQUENTIAL_SCAN,
-                    nullptr);
-                unbuffered_[shard_index] = false;
-            }
-            if (h == INVALID_HANDLE_VALUE) {
-                return core::Status::Error(
-                    core::ErrorCode::NotFound,
-                    "failed to open shard for read: " + paths_[shard_index].string());
-            }
+            task_fn(idx);
         }
 
-        if (unbuffered_[shard_index] && bounce_buf_ != nullptr) {
-            constexpr uint64_t kSectorMask  = 4095ull;
-            constexpr uint64_t kSectorBytes = 4096ull;
-            const uint64_t aligned_off = offset & ~kSectorMask;
-            uint64_t       skip_head   = offset - aligned_off;
-            LARGE_INTEGER  li{};
-            li.QuadPart = static_cast<LONGLONG>(aligned_off);
-            if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
-                return core::Status::Error(
-                    core::ErrorCode::IoError,
-                    "seek failed on shard: " + paths_[shard_index].string());
-            }
-            size_t dst_pos   = 0u;
-            size_t rem_want  = size;
-            bool   fallback  = false;
-            while (rem_want > 0u) {
-                const uint64_t need_bytes = skip_head + static_cast<uint64_t>(rem_want);
-                const uint64_t aligned_req = std::min<uint64_t>(
-                    static_cast<uint64_t>(kChunkBytes),
-                    (need_bytes + kSectorMask) & ~kSectorMask);
-                DWORD got = 0u;
-                if (!ReadFile(h, bounce_buf_, static_cast<DWORD>(aligned_req), &got, nullptr)) {
-                    if (dst_pos == 0u && GetLastError() == ERROR_INVALID_PARAMETER) {
-                        fallback = true;
-                        break;
-                    }
-                    return core::Status::Error(
-                        core::ErrorCode::IoError,
-                        "ReadFile failed on shard: " + paths_[shard_index].string());
-                }
-                if (got <= skip_head) {
-                    return core::Status::Error(
-                        core::ErrorCode::IoError,
-                        "short range read on shard: " + paths_[shard_index].string());
-                }
-                const size_t avail = static_cast<size_t>(got - skip_head);
-                const size_t take  = std::min<size_t>(avail, rem_want);
-                std::memcpy(out.data() + dst_pos, bounce_buf_ + skip_head, take);
-                dst_pos  += take;
-                rem_want -= take;
-                skip_head = 0u;
-                if (got < aligned_req && rem_want > 0u) {
-                    return core::Status::Error(
-                        core::ErrorCode::IoError,
-                        "unexpected EOF on shard: " + paths_[shard_index].string());
-                }
-                (void)kSectorBytes;
-            }
-            if (!fallback) {
-                return core::Status::Ok();
-            }
-            // Fallback for volumes requiring larger physical sector alignment (> 4096 B)
-            CloseHandle(h);
-            h = CreateFileW(
-                paths_[shard_index].wstring().c_str(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_FLAG_SEQUENTIAL_SCAN,
-                nullptr);
-            unbuffered_[shard_index] = false;
-            if (h == INVALID_HANDLE_VALUE) {
-                return core::Status::Error(
-                    core::ErrorCode::NotFound,
-                    "failed to reopen shard for buffered read: " + paths_[shard_index].string());
-            }
-        }
-
-        // Buffered Win32 FILE_FLAG_SEQUENTIAL_SCAN path
-        LARGE_INTEGER li{};
-        li.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
-            return core::Status::Error(
-                core::ErrorCode::IoError,
-                "seek failed on shard: " + paths_[shard_index].string());
-        }
-        size_t dst_pos = 0u;
-        while (dst_pos < size) {
-            const DWORD want = static_cast<DWORD>(std::min<size_t>(kChunkBytes, size - dst_pos));
-            DWORD got = 0u;
-            if (!ReadFile(h, out.data() + dst_pos, want, &got, nullptr) || got == 0u) {
-                return core::Status::Error(
-                    core::ErrorCode::IoError,
-                    "short range read on shard: " + paths_[shard_index].string());
-            }
-            dst_pos += static_cast<size_t>(got);
-        }
-        return core::Status::Ok();
-#else
-        int& fd = fds_[shard_index];
-        if (fd < 0) {
-            fd = ::open(paths_[shard_index].c_str(), O_RDONLY);
-            if (fd < 0) {
-                return core::Status::Error(
-                    core::ErrorCode::NotFound,
-                    "failed to open shard for read: " + paths_[shard_index].string());
-            }
-#if defined(POSIX_FADV_SEQUENTIAL)
-            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-        }
-        size_t dst_pos = 0u;
-        while (dst_pos < size) {
-            const size_t want = std::min<size_t>(kChunkBytes, size - dst_pos);
-            const ssize_t got = ::pread(
-                fd,
-                out.data() + dst_pos,
-                want,
-                static_cast<off_t>(offset + dst_pos));
-            if (got < 0) {
-                if (errno == EINTR) continue;
-                return core::Status::Error(
-                    core::ErrorCode::IoError,
-                    "pread failed on shard: " + paths_[shard_index].string());
-            }
-            if (got == 0) {
-                return core::Status::Error(
-                    core::ErrorCode::IoError,
-                    "short range read on shard: " + paths_[shard_index].string());
-            }
-            dst_pos += static_cast<size_t>(got);
-        }
-        return core::Status::Ok();
-#endif
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return active_helpers_ == 0u; });
+        active_fn_    = nullptr;
+        active_count_ = 0u;
     }
 
 private:
-    static constexpr size_t kChunkBytes = 16u * 1024u * 1024u;
-    std::vector<std::filesystem::path> paths_;
-#if defined(_WIN32)
-    std::vector<HANDLE> handles_;
-    std::vector<bool>   unbuffered_;
-    uint8_t*            bounce_buf_ = nullptr;
-#else
-    std::vector<int> fds_;
-#endif
+    void worker_loop() {
+        uint64_t seen_gen = 0ull;
+        for (;;) {
+            const std::function<void(uint32_t)>* fn_ptr = nullptr;
+            uint32_t count = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || generation_ != seen_gen; });
+                if (stop_) {
+                    return;
+                }
+                seen_gen = generation_;
+                fn_ptr   = active_fn_;
+                count    = active_count_;
+            }
+            if (fn_ptr != nullptr) {
+                for (;;) {
+                    const uint32_t idx = next_idx_.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= count) {
+                        break;
+                    }
+                    (*fn_ptr)(idx);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (active_helpers_ > 0u && --active_helpers_ == 0u) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    uint32_t                               total_workers_  = 1u;
+    std::vector<std::thread>               threads_;
+    std::mutex                             mu_;
+    std::condition_variable                cv_work_;
+    std::condition_variable                cv_done_;
+    const std::function<void(uint32_t)>*   active_fn_      = nullptr;
+    uint32_t                               active_count_   = 0u;
+    uint32_t                               active_helpers_ = 0u;
+    uint64_t                               generation_     = 0ull;
+    bool                                   stop_           = false;
+    std::atomic<uint32_t>                  next_idx_{0u};
 };
 
-core::Status read_gguf_tensor_raw(
-    const core::GgufShardedModel& gguf,
-    ShardStreamReader& reader,
-    const core::GgufTensorInfo& info,
-    std::vector<uint8_t>& out) {
-    if (info.shard_index >= gguf.shards.size()) {
-        return core::Status::Error(
-            core::ErrorCode::CorruptFormat,
-            "NemotronHMoeRunner: shard_index out of range for " + info.name);
+// Parallel 32-row-tile repacking + exact min power-of-2 FP8 scale computation (bit-identical to serial).
+core::Status repack_rows_parallel(
+    LoadWorkerPool& pool,
+    kernels::QuantId quant,
+    std::span<const uint8_t> src_raw,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    std::span<uint8_t> dst_bytes,
+    float* out_fp8_w_scale) {
+    const uint32_t rows = (row_end >= row_start) ? (row_end - row_start) : 0u;
+    if (rows < 64u || static_cast<uint64_t>(rows) * cols < 262144ull || pool.worker_count() <= 1u) {
+        if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+                quant, src_raw, row_start, row_end, cols, dst_bytes); !st.ok()) {
+            return st;
+        }
+        if (out_fp8_w_scale != nullptr) {
+            *out_fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(quant, dst_bytes, rows, cols);
+        }
+        return core::Status::Ok();
     }
-    if (auto st = reader.read_range_into(info.shard_index, info.file_offset, static_cast<size_t>(info.byte_size), out);
-        !st.ok()) {
-        return st;
+
+    constexpr uint32_t kTileRows = 32u;
+    const uint32_t n_row_tiles = (rows + kTileRows - 1u) / kTileRows;
+    const uint64_t rt_bytes    = kernels::repacked_matrix_bytes(quant, kTileRows, cols);
+    const uint64_t total_out   = kernels::repacked_matrix_bytes(quant, rows, cols);
+    if (rt_bytes == 0ull || total_out == 0ull || dst_bytes.size() < total_out) {
+        return kernels::repack_gguf_rows_to_tile32x256(quant, src_raw, row_start, row_end, cols, dst_bytes);
     }
-    if (out.size() < info.byte_size) {
-        return core::Status::Error(
-            core::ErrorCode::CorruptFormat,
-            "NemotronHMoeRunner: short read on tensor " + info.name);
+
+    const uint32_t n_chunks = std::min<uint32_t>(n_row_tiles, pool.worker_count() * 2u);
+    std::vector<core::Status> chunk_status(n_chunks, core::Status::Ok());
+    std::vector<float>        chunk_scales(n_chunks, std::numeric_limits<float>::infinity());
+
+    pool.parallel_for(n_chunks, [&](uint32_t c) {
+        const uint32_t rt0 = (c * n_row_tiles) / n_chunks;
+        const uint32_t rt1 = ((c + 1u) * n_row_tiles) / n_chunks;
+        if (rt0 >= rt1) {
+            return;
+        }
+        const uint32_t r0      = row_start + rt0 * kTileRows;
+        const uint32_t r1      = std::min<uint32_t>(row_end, row_start + rt1 * kTileRows);
+        const size_t   dst_off = static_cast<size_t>(rt0) * static_cast<size_t>(rt_bytes);
+        const size_t   dst_len = static_cast<size_t>(rt1 - rt0) * static_cast<size_t>(rt_bytes);
+        auto           sub_dst = dst_bytes.subspan(dst_off, dst_len);
+        auto st = kernels::repack_gguf_rows_to_tile32x256(quant, src_raw, r0, r1, cols, sub_dst);
+        if (!st.ok()) {
+            chunk_status[c] = std::move(st);
+            return;
+        }
+        if (out_fp8_w_scale != nullptr) {
+            const float s = kernels::compute_tile32x256_fp8_w_scale(quant, sub_dst, r1 - r0, cols);
+            chunk_scales[c] = s;
+        }
+    });
+
+    for (const auto& st : chunk_status) {
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    if (out_fp8_w_scale != nullptr) {
+        float min_s = std::numeric_limits<float>::infinity();
+        for (float s : chunk_scales) {
+            if (std::isfinite(s) && s > 0.0f) {
+                min_s = std::min(min_s, s);
+            }
+        }
+        *out_fp8_w_scale = (std::isfinite(min_s) && min_s > 0.0f) ? min_s : 1.0f;
     }
     return core::Status::Ok();
 }
 
-core::Status read_gguf_tensor_f32(
-    const core::GgufShardedModel& gguf,
-    ShardStreamReader& reader,
+// Double-buffered transient pinned H2D uploader scoped to load() (released before load() returns).
+class PinnedAsyncUploader {
+public:
+    static constexpr size_t kMaxSlotBytes = 64u * 1024u * 1024u;
+
+    PinnedAsyncUploader(runtime::TpWorld& tp_world, const std::vector<int>& rank_devices)
+        : tp_world_(tp_world), ranks_(rank_devices.size()) {
+        for (size_t r = 0u; r < rank_devices.size(); ++r) {
+            ranks_[r].device_id = rank_devices[r];
+            auto e0 = runtime::HipEvent::create(rank_devices[r]);
+            auto e1 = runtime::HipEvent::create(rank_devices[r]);
+            if (e0.ok() && e1.ok()) {
+                ranks_[r].done[0]    = std::move(e0.value());
+                ranks_[r].done[1]    = std::move(e1.value());
+                ranks_[r].has_events = true;
+            }
+        }
+    }
+
+    ~PinnedAsyncUploader() noexcept {
+        sync_and_release();
+    }
+
+    PinnedAsyncUploader(const PinnedAsyncUploader&)            = delete;
+    PinnedAsyncUploader& operator=(const PinnedAsyncUploader&) = delete;
+
+    // Acquires a reusable pinned host buffer for direct CPU repacking (returns nullptr if bytes > kMaxSlotBytes or OOM).
+    uint8_t* acquire_direct_slot(uint32_t rank, size_t bytes, uint32_t& out_slot_idx) {
+        if (rank >= ranks_.size() || bytes == 0u || bytes > kMaxSlotBytes || !ranks_[rank].has_events) {
+            return nullptr;
+        }
+        auto& rk   = ranks_[rank];
+        const uint32_t s = rk.next_slot;
+        if (rk.pending[s]) {
+            (void)rk.done[s].synchronize();
+            rk.pending[s] = false;
+        }
+        if (!rk.stage[s].valid() || rk.stage[s].size_bytes() < bytes) {
+            const size_t alloc_b = std::max<size_t>(bytes, kMaxSlotBytes);
+            auto p = runtime::HipPinnedBuffer::allocate(alloc_b, runtime::kDefaultPinnedMallocFlags);
+            if (!p.ok()) {
+                return nullptr;
+            }
+            rk.stage[s] = std::move(p.value());
+        }
+        out_slot_idx = s;
+        return rk.stage[s].host_as<uint8_t>();
+    }
+
+    core::Status commit_direct_slot(uint32_t rank, uint32_t slot_idx, void* dst_dev, size_t bytes) {
+        auto& rk = ranks_[rank];
+        auto dg  = runtime::HipDeviceGuard::make(rk.device_id);
+        if (!dg.ok()) {
+            return dg.status();
+        }
+        auto& strm = tp_world_.stream(rank);
+        const hipError_t err = hipMemcpyAsync(
+            dst_dev, rk.stage[slot_idx].host_ptr(), bytes, hipMemcpyHostToDevice, strm.native_handle());
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(err, "NemotronHMoeRunner: hipMemcpyAsync H2D", rk.device_id);
+        }
+        if (auto est = rk.done[slot_idx].record(strm); !est.ok()) {
+            return est;
+        }
+        rk.pending[slot_idx] = true;
+        rk.next_slot         = slot_idx ^ 1u;
+        return core::Status::Ok();
+    }
+
+    // Streams an arbitrary host buffer to device via pinned async double-buffered chunks (fallback to sync hipMemcpy).
+    core::Status upload_from_host(uint32_t rank, void* dst_dev, const void* src_host, size_t bytes) {
+        if (bytes == 0u) {
+            return core::Status::Ok();
+        }
+        const auto* src_bytes = static_cast<const uint8_t*>(src_host);
+        auto*       dst_bytes = static_cast<uint8_t*>(dst_dev);
+        size_t      off       = 0u;
+        while (off < bytes) {
+            const size_t chunk = std::min<size_t>(kMaxSlotBytes, bytes - off);
+            uint32_t slot_idx  = 0u;
+            uint8_t* slot_ptr  = acquire_direct_slot(rank, chunk, slot_idx);
+            if (slot_ptr == nullptr) {
+                auto dg = runtime::HipDeviceGuard::make(ranks_[rank].device_id);
+                if (!dg.ok()) return dg.status();
+                const hipError_t err = hipMemcpy(dst_bytes + off, src_bytes + off, bytes - off, hipMemcpyHostToDevice);
+                if (err != hipSuccess) {
+                    return runtime::hip_error_status(err, "NemotronHMoeRunner: hipMemcpy H2D", ranks_[rank].device_id);
+                }
+                return core::Status::Ok();
+            }
+            std::memcpy(slot_ptr, src_bytes + off, chunk);
+            if (auto st = commit_direct_slot(rank, slot_idx, dst_bytes + off, chunk); !st.ok()) {
+                return st;
+            }
+            off += chunk;
+        }
+        return core::Status::Ok();
+    }
+
+    void sync_and_release() noexcept {
+        for (auto& rk : ranks_) {
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                if (rk.pending[s]) {
+                    (void)rk.done[s].synchronize();
+                    rk.pending[s] = false;
+                }
+                (void)rk.stage[s].free();
+            }
+        }
+    }
+
+private:
+    struct RankUploader {
+        int                      device_id  = 0;
+        bool                     has_events = false;
+        uint32_t                 next_slot  = 0u;
+        runtime::HipPinnedBuffer stage[2]{};
+        runtime::HipEvent        done[2]{};
+        bool                     pending[2]{false, false};
+    };
+
+    runtime::TpWorld&         tp_world_;
+    std::vector<RankUploader> ranks_;
+};
+
+// RAII wrapper returning a prefetched buffer back to TensorPrefetchQueue on scope exit.
+class ScopedPrefetchedTensor {
+public:
+    ScopedPrefetchedTensor(core::TensorPrefetchQueue* q, core::PrefetchedBuffer&& item) noexcept
+        : q_(q), item_(std::move(item)) {}
+    ~ScopedPrefetchedTensor() noexcept {
+        if (q_ != nullptr) {
+            q_->recycle(std::move(item_));
+        }
+    }
+    ScopedPrefetchedTensor(const ScopedPrefetchedTensor&)            = delete;
+    ScopedPrefetchedTensor& operator=(const ScopedPrefetchedTensor&) = delete;
+
+    [[nodiscard]] std::span<const uint8_t> view() const noexcept { return item_.view(); }
+
+private:
+    core::TensorPrefetchQueue* q_ = nullptr;
+    core::PrefetchedBuffer     item_{};
+};
+
+core::Status decode_gguf_tensor_f32(
     const core::GgufTensorInfo& info,
-    std::vector<float>& out,
-    std::vector<uint8_t>& scratch_raw) {
-    if (auto st = read_gguf_tensor_raw(gguf, reader, info, scratch_raw); !st.ok()) {
-        return st;
+    std::span<const uint8_t> raw_view,
+    std::vector<float>& out) {
+    if (raw_view.size() < info.byte_size) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "NemotronHMoeRunner: short read on tensor " + info.name);
     }
     const uint64_t n = tensor_total_elems(info);
     out.resize(static_cast<size_t>(n));
     if (info.quant_type == core::GgufQuantType::F32) {
-        std::memcpy(out.data(), scratch_raw.data(), static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(out.data(), raw_view.data(), static_cast<size_t>(n) * sizeof(float));
         return core::Status::Ok();
     }
     if (info.quant_type == core::GgufQuantType::F16) {
-        const auto* src = reinterpret_cast<const uint16_t*>(scratch_raw.data());
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_view.data());
         for (uint64_t i = 0u; i < n; ++i) {
             out[static_cast<size_t>(i)] = kernels::f16_to_f32(src[i]);
         }
         return core::Status::Ok();
     }
     if (info.quant_type == core::GgufQuantType::BF16) {
-        const auto* src = reinterpret_cast<const uint16_t*>(scratch_raw.data());
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_view.data());
         for (uint64_t i = 0u; i < n; ++i) {
             out[static_cast<size_t>(i)] = kernels::bf16_to_f32(src[i]);
         }
@@ -422,7 +492,7 @@ core::Status read_gguf_tensor_f32(
     for (uint64_t r = 0u; r < rows; ++r) {
         auto st = kernels::dequantize_gguf_row_f32(
             qid,
-            std::span<const uint8_t>(scratch_raw.data() + static_cast<size_t>(r) * row_bytes, row_bytes),
+            raw_view.subspan(static_cast<size_t>(r) * row_bytes, row_bytes),
             cols,
             std::span<float>(out.data() + static_cast<size_t>(r) * cols, cols));
         if (!st.ok()) {
@@ -630,9 +700,240 @@ core::Status upload_bytes_to_device(
     }
     return core::Status::Ok();
 }
+struct NemotronHostPrefetchSession final : public HostPrefetchSession {
+    std::filesystem::path                    model_path;
+    core::GgufShardedModel                   gguf{};
+    core::GgufModelSummary                   summary{};
+    std::vector<uint8_t>                     layer_kinds; // 0=Mamba2, 1=Moe, 2=Attention
+    std::vector<uint32_t>                    layer_sub_indices;
+    uint32_t                                 n_mamba_layers = 0u;
+    uint32_t                                 n_moe_layers   = 0u;
+    uint32_t                                 n_attn_layers  = 0u;
+    std::vector<const core::GgufTensorInfo*> expected_infos;
+    std::unique_ptr<core::TensorPrefetchQueue> prefetch_q;
+    std::atomic<bool>                        consumed{false};
+
+    void wait_io_done() noexcept override {
+        if (prefetch_q != nullptr) {
+            prefetch_q->wait_io_done();
+        }
+    }
+};
+
+core::Result<std::shared_ptr<NemotronHostPrefetchSession>> build_nemotron_host_prefetch(
+    const std::filesystem::path& model_path) {
+    if (model_path.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "NemotronHMoeRunner: empty model_path");
+    }
+    auto sess = std::make_shared<NemotronHostPrefetchSession>();
+    sess->model_path = model_path;
+
+    core::RealFileSystem io;
+    core::GgufReadOptions ropts{};
+    ropts.skip_large_arrays      = true;
+    ropts.large_array_threshold  = 1024u;
+    ropts.validate_tensor_bounds = true;
+
+    auto gguf_res = core::read_gguf_sharded(model_path, ropts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    sess->gguf    = std::move(gguf_res.value());
+    sess->summary = core::summarize_gguf_model(sess->gguf);
+
+    const auto& gguf = sess->gguf;
+    const auto& sum  = sess->summary;
+    if (sum.architecture != "nemotron_h_moe") {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "NemotronHMoeRunner: expected general.architecture == 'nemotron_h_moe', got '" + sum.architecture + "'");
+    }
+    if (sum.has_dropped_legacy_quants()) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "NemotronHMoeRunner: model contains dropped legacy quants unsupported by Valinor Native");
+    }
+
+    const uint32_t n_layers = sum.block_count;
+    const uint32_t H        = sum.embedding_length;
+    const uint32_t V        = sum.vocab_size;
+    if (n_layers == 0u || H == 0u || V == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "NemotronHMoeRunner: GGUF missing required block_count/embedding_length/vocab_size");
+    }
+
+    sess->layer_kinds.resize(n_layers, 0u);
+    sess->layer_sub_indices.resize(n_layers, 0u);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        if (gguf.find_tensor(make_layer_name(l, "ssm_in.weight")) != nullptr) {
+            sess->layer_kinds[l]       = 0u;
+            sess->layer_sub_indices[l] = sess->n_mamba_layers++;
+        } else if (gguf.find_tensor(make_layer_name(l, "ffn_gate_inp.weight")) != nullptr ||
+                   gguf.find_tensor(make_layer_name(l, "ffn_up_exps.weight")) != nullptr) {
+            sess->layer_kinds[l]       = 1u;
+            sess->layer_sub_indices[l] = sess->n_moe_layers++;
+        } else if (gguf.find_tensor(make_layer_name(l, "attn_q.weight")) != nullptr) {
+            sess->layer_kinds[l]       = 2u;
+            sess->layer_sub_indices[l] = sess->n_attn_layers++;
+        } else {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "NemotronHMoeRunner: unable to classify blk." + std::to_string(l) + " sublayer");
+        }
+    }
+
+    uint32_t shared_ffn = sum.expert_shared_feed_forward_length;
+    if (shared_ffn == 0u && sess->n_moe_layers > 0u) {
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            if (sess->layer_kinds[l] != 1u) continue;
+            if (const auto* t_sh = gguf.find_tensor(make_layer_name(l, "ffn_up_shexp.weight"))) {
+                shared_ffn = tensor_dim_or(*t_sh, 1u, 0u);
+            }
+            break;
+        }
+    }
+
+    const auto* t_embd  = gguf.find_tensor("token_embd.weight");
+    const auto* t_onorm = gguf.find_tensor("output_norm.weight");
+    const auto* t_out   = gguf.find_tensor("output.weight");
+    if (t_embd == nullptr) {
+        return core::Status::Error(core::ErrorCode::CorruptFormat, "NemotronHMoeRunner: missing token_embd.weight");
+    }
+    if (t_onorm == nullptr) {
+        return core::Status::Error(core::ErrorCode::CorruptFormat, "NemotronHMoeRunner: missing output_norm.weight");
+    }
+    if (t_out == nullptr) {
+        t_out = t_embd;
+    }
+
+    std::vector<std::filesystem::path> shard_paths;
+    shard_paths.reserve(gguf.shards.size());
+    for (const auto& sh : gguf.shards) {
+        shard_paths.push_back(sh.path);
+    }
+    std::vector<core::PrefetchRange> prefetch_ranges;
+    prefetch_ranges.reserve(static_cast<size_t>(n_layers) * 8u + 8u);
+    sess->expected_infos.reserve(static_cast<size_t>(n_layers) * 8u + 8u);
+    auto enqueue_prefetch = [&](const core::GgufTensorInfo* ti) -> core::Status {
+        if (ti == nullptr) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "NemotronHMoeRunner: null tensor in prefetch schedule");
+        }
+        if (ti->shard_index >= gguf.shards.size()) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "NemotronHMoeRunner: shard_index out of range for " + ti->name);
+        }
+        prefetch_ranges.push_back(core::PrefetchRange{ti->shard_index, ti->file_offset, static_cast<size_t>(ti->byte_size)});
+        sess->expected_infos.push_back(ti);
+        return core::Status::Ok();
+    };
+
+    // Strict monotonic file order: token_embd (start of file) -> blk.0..N-1 -> output_norm + output (end of file)
+    if (auto st = enqueue_prefetch(t_embd); !st.ok()) return st;
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const auto* t_pnorm = gguf.find_tensor(make_layer_name(l, "attn_norm.weight"));
+        if (t_pnorm == nullptr) {
+            t_pnorm = gguf.find_tensor(make_layer_name(l, "ffn_norm.weight"));
+        }
+        if (t_pnorm == nullptr) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "NemotronHMoeRunner: missing attn_norm.weight on layer " + std::to_string(l));
+        }
+        if (auto st = enqueue_prefetch(t_pnorm); !st.ok()) return st;
+        const uint8_t kind = sess->layer_kinds[l];
+        if (kind == 0u) {
+            const auto* t_in   = gguf.find_tensor(make_layer_name(l, "ssm_in.weight"));
+            const auto* t_outm = gguf.find_tensor(make_layer_name(l, "ssm_out.weight"));
+            const auto* t_cw   = gguf.find_tensor(make_layer_name(l, "ssm_conv1d.weight"));
+            const auto* t_cb   = gguf.find_tensor(make_layer_name(l, "ssm_conv1d.bias"));
+            const auto* t_a    = gguf.find_tensor(make_layer_name(l, "ssm_a"));
+            const auto* t_d    = gguf.find_tensor(make_layer_name(l, "ssm_d"));
+            const auto* t_dtb  = gguf.find_tensor(make_layer_name(l, "ssm_dt.bias"));
+            const auto* t_sn   = gguf.find_tensor(make_layer_name(l, "ssm_norm.weight"));
+            if (!t_in || !t_outm || !t_cw || !t_a || !t_d || !t_sn) {
+                return core::Status::Error(
+                    core::ErrorCode::CorruptFormat,
+                    "NemotronHMoeRunner: missing Mamba-2 tensor on layer " + std::to_string(l));
+            }
+            if (auto st = enqueue_prefetch(t_in); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_outm); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_cw); !st.ok()) return st;
+            if (t_cb != nullptr) { if (auto st = enqueue_prefetch(t_cb); !st.ok()) return st; }
+            if (auto st = enqueue_prefetch(t_a); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_d); !st.ok()) return st;
+            if (t_dtb != nullptr) { if (auto st = enqueue_prefetch(t_dtb); !st.ok()) return st; }
+            if (auto st = enqueue_prefetch(t_sn); !st.ok()) return st;
+        } else if (kind == 1u) {
+            const auto* t_rtr = gguf.find_tensor(make_layer_name(l, "ffn_gate_inp.weight"));
+            const auto* t_rb  = gguf.find_tensor(make_layer_name(l, "exp_probs_b.bias"));
+            if (t_rb == nullptr) {
+                t_rb = gguf.find_tensor(make_layer_name(l, "ffn_gate_inp.bias"));
+            }
+            const auto* t_up  = gguf.find_tensor(make_layer_name(l, "ffn_up_exps.weight"));
+            const auto* t_dn  = gguf.find_tensor(make_layer_name(l, "ffn_down_exps.weight"));
+            if (!t_rtr || !t_up || !t_dn) {
+                return core::Status::Error(
+                    core::ErrorCode::CorruptFormat,
+                    "NemotronHMoeRunner: missing MoE tensors on layer " + std::to_string(l));
+            }
+            if (auto st = enqueue_prefetch(t_rtr); !st.ok()) return st;
+            if (t_rb != nullptr) { if (auto st = enqueue_prefetch(t_rb); !st.ok()) return st; }
+            const auto* t_shu = gguf.find_tensor(make_layer_name(l, "ffn_up_shexp.weight"));
+            const auto* t_shd = gguf.find_tensor(make_layer_name(l, "ffn_down_shexp.weight"));
+            if (t_shu != nullptr && t_shd != nullptr && shared_ffn > 0u) {
+                if (auto st = enqueue_prefetch(t_shu); !st.ok()) return st;
+                if (auto st = enqueue_prefetch(t_shd); !st.ok()) return st;
+            }
+            if (auto st = enqueue_prefetch(t_up); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_dn); !st.ok()) return st;
+        } else {
+            const auto* t_q  = gguf.find_tensor(make_layer_name(l, "attn_q.weight"));
+            const auto* t_k  = gguf.find_tensor(make_layer_name(l, "attn_k.weight"));
+            const auto* t_v  = gguf.find_tensor(make_layer_name(l, "attn_v.weight"));
+            const auto* t_o  = gguf.find_tensor(make_layer_name(l, "attn_output.weight"));
+            const auto* t_qn = gguf.find_tensor(make_layer_name(l, "attn_q_norm.weight"));
+            const auto* t_kn = gguf.find_tensor(make_layer_name(l, "attn_k_norm.weight"));
+            if (!t_q || !t_k || !t_v || !t_o) {
+                return core::Status::Error(
+                    core::ErrorCode::CorruptFormat,
+                    "NemotronHMoeRunner: missing attn_{q,k,v,output}.weight on layer " + std::to_string(l));
+            }
+            if (auto st = enqueue_prefetch(t_q); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_k); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_v); !st.ok()) return st;
+            if (auto st = enqueue_prefetch(t_o); !st.ok()) return st;
+            if (t_qn != nullptr) { if (auto st = enqueue_prefetch(t_qn); !st.ok()) return st; }
+            if (t_kn != nullptr) { if (auto st = enqueue_prefetch(t_kn); !st.ok()) return st; }
+        }
+    }
+    if (auto st = enqueue_prefetch(t_onorm); !st.ok()) return st;
+    if (auto st = enqueue_prefetch(t_out); !st.ok()) return st;
+
+    sess->prefetch_q = std::make_unique<core::TensorPrefetchQueue>(
+        std::move(shard_paths),
+        std::move(prefetch_ranges),
+        core::recommended_prefetch_inflight_bytes());
+    return sess;
+}
 #endif
 
 } // namespace
+
+std::shared_ptr<HostPrefetchSession> start_nemotron_host_prefetch(
+    const std::filesystem::path& model_path) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    auto res = build_nemotron_host_prefetch(model_path);
+    if (!res.ok()) {
+        return nullptr;
+    }
+    return res.value();
+#else
+    (void)model_path;
+    return nullptr;
+#endif
+}
 
 NemotronHMoeRunner::~NemotronHMoeRunner() {
     kv_mgr_.set_full_block_evict_callback(nullptr);
@@ -823,69 +1124,50 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
     };
 
-    core::RealFileSystem io;
-    core::GgufReadOptions ropts{};
-    ropts.skip_large_arrays      = true;
-    ropts.large_array_threshold  = 1024u;
-    ropts.validate_tensor_bounds = true;
-
-    auto gguf_res = core::read_gguf_sharded(cfg.model_path, ropts, &io);
-    if (!gguf_res.ok()) {
-        (void)core::log_diag_error(
-            "engine", "nemotron_h_moe", "Failed reading GGUF sharded model",
-            "path=" + cfg.model_path.string() + " error=" + gguf_res.status().to_string(),
-            "Verify the model GGUF path and integrity.");
-        return gguf_res.status();
+    std::shared_ptr<NemotronHostPrefetchSession> prefetch_sess;
+    if (cfg.host_prefetch != nullptr) {
+        if (auto pre = std::dynamic_pointer_cast<NemotronHostPrefetchSession>(cfg.host_prefetch);
+            pre != nullptr && pre->model_path == cfg.model_path && pre->prefetch_q != nullptr) {
+            bool expected_false = false;
+            if (pre->consumed.compare_exchange_strong(expected_false, true)) {
+                prefetch_sess = std::move(pre);
+            }
+        }
     }
-    const auto& gguf = gguf_res.value();
-    ShardStreamReader shard_reader(gguf);
-    const auto  sum  = core::summarize_gguf_model(gguf);
+    if (prefetch_sess == nullptr) {
+        auto built = build_nemotron_host_prefetch(cfg.model_path);
+        if (!built.ok()) {
+            (void)core::log_diag_error(
+                "engine", "nemotron_h_moe", "Failed reading GGUF sharded model",
+                "path=" + cfg.model_path.string() + " error=" + built.status().to_string(),
+                "Verify the model GGUF path and integrity.");
+            return built.status();
+        }
+        prefetch_sess = std::move(built.value());
+        prefetch_sess->consumed.store(true);
+    }
+    const auto& gguf = prefetch_sess->gguf;
+    const auto& sum  = prefetch_sess->summary;
     const auto t_after_gguf = std::chrono::steady_clock::now();
-
-    if (sum.architecture != "nemotron_h_moe") {
-        (void)core::log_diag_error(
-            "engine", "nemotron_h_moe", "Architecture mismatch in NemotronHMoeRunner::load",
-            "expected=nemotron_h_moe actual=" + sum.architecture,
-            "Dispatch through ModelRegistry::create_for_gguf.");
-        return core::Status::Error(
-            core::ErrorCode::UnsupportedFormat,
-            "NemotronHMoeRunner: expected general.architecture == 'nemotron_h_moe', got '" + sum.architecture + "'");
-    }
-    if (sum.has_dropped_legacy_quants()) {
-        return core::Status::Error(
-            core::ErrorCode::UnsupportedFormat,
-            "NemotronHMoeRunner: model contains dropped legacy quants unsupported by Valinor Native");
-    }
 
     const uint32_t n_layers = sum.block_count;
     const uint32_t H        = sum.embedding_length;
     const uint32_t V        = sum.vocab_size;
-    if (n_layers == 0u || H == 0u || V == 0u) {
-        return core::Status::Error(
-            core::ErrorCode::CorruptFormat,
-            "NemotronHMoeRunner: GGUF missing required block_count/embedding_length/vocab_size");
-    }
 
-    // 1. Classify every layer from GGUF tensors (Mamba2 / Moe / Attention).
+    // 1. Copy classified layer metadata from prefetch session
     layer_metas_.clear();
     layer_metas_.resize(n_layers);
     moe_layer_indices_.clear();
-    n_mamba_layers_ = 0u;
-    n_moe_layers_   = 0u;
-    n_attn_layers_  = 0u;
+    n_mamba_layers_ = prefetch_sess->n_mamba_layers;
+    n_moe_layers_   = prefetch_sess->n_moe_layers;
+    n_attn_layers_  = prefetch_sess->n_attn_layers;
     for (uint32_t l = 0u; l < n_layers; ++l) {
-        if (gguf.find_tensor(make_layer_name(l, "ssm_in.weight")) != nullptr) {
-            layer_metas_[l] = {LayerKind::Mamba2, n_mamba_layers_++};
-        } else if (gguf.find_tensor(make_layer_name(l, "ffn_gate_inp.weight")) != nullptr ||
-                   gguf.find_tensor(make_layer_name(l, "ffn_up_exps.weight")) != nullptr) {
-            layer_metas_[l] = {LayerKind::Moe, n_moe_layers_++};
+        const LayerKind k = (prefetch_sess->layer_kinds[l] == 0u)
+                                ? LayerKind::Mamba2
+                                : ((prefetch_sess->layer_kinds[l] == 1u) ? LayerKind::Moe : LayerKind::Attention);
+        layer_metas_[l] = {k, prefetch_sess->layer_sub_indices[l]};
+        if (k == LayerKind::Moe) {
             moe_layer_indices_.push_back(l);
-        } else if (gguf.find_tensor(make_layer_name(l, "attn_q.weight")) != nullptr) {
-            layer_metas_[l] = {LayerKind::Attention, n_attn_layers_++};
-        } else {
-            return core::Status::Error(
-                core::ErrorCode::CorruptFormat,
-                "NemotronHMoeRunner: unable to classify blk." + std::to_string(l) + " sublayer");
         }
     }
 
@@ -981,6 +1263,21 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
+    // 2b. Bind token_embd/output tensors & already-running background TensorPrefetchQueue
+    const auto* t_embd  = gguf.find_tensor("token_embd.weight");
+    const auto* t_onorm = gguf.find_tensor("output_norm.weight");
+    const auto* t_out   = gguf.find_tensor("output.weight");
+    if (t_out == nullptr) {
+        t_out = t_embd; // Tied embeddings fallback
+    }
+    const kernels::QuantId embd_q = kernels::quant_id_from_gguf(t_embd->quant_type);
+    const kernels::QuantId out_q  = kernels::quant_id_from_gguf(t_out->quant_type);
+    const uint64_t embd_repacked_bytes = kernels::repacked_matrix_bytes(embd_q, V, H);
+
+    auto& prefetch_q        = *prefetch_sess->prefetch_q;
+    const auto& prefetch_expected = prefetch_sess->expected_infos;
+    size_t prefetch_cursor  = 0u;
+
     // 3. Initialize TpWorld & Sharding Geometries
     auto tw_res = runtime::TpWorld::create(cfg.world);
     if (!tw_res.ok()) {
@@ -1075,20 +1372,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     if (!bmb_res.ok()) return bmb_res.status();
     batch_mailbox_ = std::move(bmb_res.value());
 
-    // 5. Token embedding tensor & output tensor lookup
-    const auto* t_embd = gguf.find_tensor("token_embd.weight");
-    const auto* t_out  = gguf.find_tensor("output.weight");
-    if (t_embd == nullptr) {
-        return core::Status::Error(core::ErrorCode::CorruptFormat, "NemotronHMoeRunner: missing token_embd.weight");
-    }
-    if (t_out == nullptr) {
-        t_out = t_embd; // Tied embeddings fallback
-    }
-    const kernels::QuantId embd_q = kernels::quant_id_from_gguf(t_embd->quant_type);
-    const kernels::QuantId out_q  = kernels::quant_id_from_gguf(t_out->quant_type);
-    const uint64_t embd_repacked_bytes = kernels::repacked_matrix_bytes(embd_q, V, H);
-
-    // Optional shared GPU-mapped pinned host embedding buffer
+    // 5. Optional shared GPU-mapped pinned host embedding buffer (repacked in parallel during Step 8a)
     if (cfg.host_embed) {
         auto pin_res = runtime::HipPinnedBuffer::allocate(
             static_cast<size_t>(align_up_256(embd_repacked_bytes)),
@@ -1097,16 +1381,6 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             return pin_res.status();
         }
         host_embd_pinned_ = std::move(pin_res.value());
-        std::vector<uint8_t> raw_emb;
-        if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_embd, raw_emb); !st.ok()) {
-            return st;
-        }
-        if (auto st = kernels::repack_gguf_rows_to_tile32x256(
-                embd_q, raw_emb, 0u, V, H,
-                std::span<uint8_t>(host_embd_pinned_.host_as<uint8_t>(), static_cast<size_t>(embd_repacked_bytes)));
-            !st.ok()) {
-            return st;
-        }
     }
 
     // 6. Plan MoE expert VRAM vs pinned-host residency per rank (honoring moe_vram_expert_budget_bytes + ranking)
@@ -1892,23 +2166,79 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
-    // 8. Streamed weight load & repacking into StaticWeights (+ pinned host MoE overflow)
+    // 7b. Preload all required HIP kernel code objects now while background NVMe prefetch fills RAM!
     const auto t_after_alloc = std::chrono::steady_clock::now();
+    for (uint32_t r = 0u; r < ws; ++r) {
+        const auto& strm = tp_world_.stream(r);
+        if (auto st = kernels::preload_fused_ops_module(strm); !st.ok()) return st;
+        if (n_mamba_layers_ > 0u) {
+            if (auto st = kernels::preload_mamba2_module(strm); !st.ok()) return st;
+        }
+        if (n_moe_layers_ > 0u) {
+            if (auto st = kernels::preload_moe_kernels_module(strm); !st.ok()) return st;
+        }
+        if (n_attn_layers_ > 0u) {
+            if (auto st = kernels::preload_paged_attention_module(strm, cfg.kv_k_dtype); !st.ok()) return st;
+        }
+        if (auto st = kernels::preload_tp_sampler_module(strm); !st.ok()) return st;
+        if (auto st = kernels::preload_splitk_reduce_module(strm); !st.ok()) return st;
+        for (const auto q : used_quants) {
+            if (auto st = kernels::preload_quant_module(strm, q); !st.ok()) return st;
+        }
+    }
+    const auto t_after_preload = std::chrono::steady_clock::now();
+
+    // 8. Overlapped weight load, persistent-pool parallel repacking & pinned async H2D into StaticWeights
     uint64_t moe_read_ms   = 0ull;
     uint64_t moe_repack_ms = 0ull;
     uint64_t moe_h2d_ms    = 0ull;
-    std::vector<uint8_t> raw_buf;
     std::vector<uint8_t> slice_buf;
     std::vector<uint8_t> repack_buf;
     std::vector<uint8_t> vram_stage_buf;
     std::vector<float>   f32_buf;
     all_fp8_w_scales_finite_ = true;
 
-    auto upload_f32_vec = [&](RankState& rs, std::span<const float> data, const float*& out_ptr) -> core::Status {
+    const uint32_t hw_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    LoadWorkerPool worker_pool(std::min<uint32_t>(16u, hw_threads));
+
+    std::vector<int> rank_devices(ws, 0);
+    for (uint32_t r = 0u; r < ws; ++r) {
+        rank_devices[r] = ranks_[r].device_id;
+    }
+    PinnedAsyncUploader uploader(tp_world_, rank_devices);
+
+    auto pop_prefetched = [&](const core::GgufTensorInfo& expected) -> core::Result<core::PrefetchedBuffer> {
+        if (prefetch_cursor >= prefetch_expected.size() || prefetch_expected[prefetch_cursor] != &expected) {
+            return core::Status::Error(
+                core::ErrorCode::InternalError,
+                "NemotronHMoeRunner: prefetch schedule mismatch on " + expected.name);
+        }
+        ++prefetch_cursor;
+        auto res = prefetch_q.pop_next();
+        if (!res.ok()) {
+            return res.status();
+        }
+        if (res.value().view().size() < expected.byte_size) {
+            prefetch_q.recycle(std::move(res.value()));
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "NemotronHMoeRunner: short read on tensor " + expected.name);
+        }
+        return res;
+    };
+
+    auto read_prefetched_f32 = [&](const core::GgufTensorInfo& info, std::vector<float>& out) -> core::Status {
+        auto pres = pop_prefetched(info);
+        if (!pres.ok()) return pres.status();
+        ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+        return decode_gguf_tensor_f32(info, guard.view(), out);
+    };
+
+    auto upload_f32_vec = [&](uint32_t r, RankState& rs, std::span<const float> data, const float*& out_ptr) -> core::Status {
         const size_t bytes = data.size() * sizeof(float);
         auto dev_res = rs.arena.alloc_static_weight(align_up_256(bytes), kAlign256);
         if (!dev_res.ok()) return dev_res.status();
-        if (auto st = upload_bytes_to_device(rs.device_id, dev_res.value().ptr, data.data(), bytes); !st.ok()) {
+        if (auto st = uploader.upload_from_host(r, dev_res.value().ptr, data.data(), bytes); !st.ok()) {
             return st;
         }
         out_ptr = static_cast<const float*>(dev_res.value().ptr);
@@ -1916,6 +2246,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     };
 
     auto repack_and_upload_vram = [&](
+        uint32_t r,
         RankState& rs,
         std::span<const uint8_t> src_raw,
         uint32_t row_start,
@@ -1925,75 +2256,62 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         kernels::WeightTensor& out_wt) -> core::Status {
         const uint32_t rows = row_end - row_start;
         const uint64_t rb   = kernels::repacked_matrix_bytes(quant, rows, cols);
-        repack_buf.resize(static_cast<size_t>(rb));
-        if (auto st = kernels::repack_gguf_rows_to_tile32x256(
-                quant, src_raw, row_start, row_end, cols, repack_buf); !st.ok()) {
-            return st;
-        }
-        const float w_scale = kernels::compute_tile32x256_fp8_w_scale(quant, repack_buf, rows, cols);
-        if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
-            all_fp8_w_scales_finite_ = false;
-        }
         auto dev_res = rs.arena.alloc_static_weight(align_up_256(rb), kAlign256);
         if (!dev_res.ok()) return dev_res.status();
-        if (auto st = upload_bytes_to_device(rs.device_id, dev_res.value().ptr, repack_buf.data(), static_cast<size_t>(rb)); !st.ok()) {
-            return st;
+
+        float w_scale = 1.0f;
+        uint32_t slot_idx = 0u;
+        uint8_t* direct_pin = uploader.acquire_direct_slot(r, static_cast<size_t>(rb), slot_idx);
+        if (direct_pin != nullptr) {
+            if (auto st = repack_rows_parallel(
+                    worker_pool, quant, src_raw, row_start, row_end, cols,
+                    std::span<uint8_t>(direct_pin, static_cast<size_t>(rb)), &w_scale); !st.ok()) {
+                return st;
+            }
+            if (auto st = uploader.commit_direct_slot(r, slot_idx, dev_res.value().ptr, static_cast<size_t>(rb)); !st.ok()) {
+                return st;
+            }
+        } else {
+            repack_buf.resize(static_cast<size_t>(rb));
+            if (auto st = repack_rows_parallel(
+                    worker_pool, quant, src_raw, row_start, row_end, cols,
+                    repack_buf, &w_scale); !st.ok()) {
+                return st;
+            }
+            if (auto st = uploader.upload_from_host(r, dev_res.value().ptr, repack_buf.data(), static_cast<size_t>(rb)); !st.ok()) {
+                return st;
+            }
+        }
+        if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
+            all_fp8_w_scales_finite_ = false;
         }
         out_wt = kernels::WeightTensor::make_repacked(dev_res.value().ptr, rows, cols, quant);
         out_wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
         return core::Status::Ok();
     };
 
-    // 8a. Load token_embd, output_norm, output.weight
+    // 8a. Load token_embd (offset 0 of GGUF; output_norm & output.weight stream monotonically in Step 8c!)
     {
+        auto pres = pop_prefetched(*t_embd);
+        if (!pres.ok()) return pres.status();
+        ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
         if (!cfg.host_embed) {
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_embd, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < ws; ++r) {
-                if (auto st = repack_and_upload_vram(ranks_[r], raw_buf, 0u, V, H, embd_q, ranks_[r].W_embd); !st.ok()) {
+                if (auto st = repack_and_upload_vram(r, ranks_[r], guard.view(), 0u, V, H, embd_q, ranks_[r].W_embd); !st.ok()) {
                     return st;
                 }
             }
         } else {
+            if (auto st = repack_rows_parallel(
+                    worker_pool, embd_q, guard.view(), 0u, V, H,
+                    std::span<uint8_t>(host_embd_pinned_.host_as<uint8_t>(), static_cast<size_t>(embd_repacked_bytes)),
+                    nullptr); !st.ok()) {
+                return st;
+            }
             for (uint32_t r = 0u; r < ws; ++r) {
                 ranks_[r].W_embd = kernels::WeightTensor::make_repacked(
                     host_embd_pinned_.device_ptr(), V, H, embd_q);
             }
-        }
-
-        const auto* t_onorm = gguf.find_tensor("output_norm.weight");
-        if (t_onorm == nullptr) {
-            return core::Status::Error(core::ErrorCode::CorruptFormat, "NemotronHMoeRunner: missing output_norm.weight");
-        }
-        if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_onorm, f32_buf, raw_buf); !st.ok()) return st;
-        for (uint32_t r = 0u; r < ws; ++r) {
-            if (auto st = upload_f32_vec(ranks_[r], f32_buf, ranks_[r].output_norm_w); !st.ok()) return st;
-        }
-
-        if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_out, raw_buf); !st.ok()) return st;
-        for (uint32_t r = 0u; r < ws; ++r) {
-            kernels::WeightTensor w_lm{};
-            if (auto st = repack_and_upload_vram(
-                    ranks_[r], raw_buf,
-                    static_cast<uint32_t>(ranks_[r].vocab_shard.start),
-                    static_cast<uint32_t>(ranks_[r].vocab_shard.end),
-                    H, out_q, w_lm); !st.ok()) {
-                return st;
-            }
-            blocks::LmHeadConfig lhc{};
-            lhc.rank                = r;
-            lhc.hidden_size         = H;
-            lhc.vocab_local         = static_cast<uint32_t>(ranks_[r].vocab_shard.count());
-            lhc.vocab_offset        = static_cast<uint32_t>(ranks_[r].vocab_shard.start);
-            lhc.vocab_total         = V;
-            lhc.rms_eps             = spec_.rms_eps;
-            lhc.logit_scale         = spec_.logit_scale;
-            lhc.final_logit_softcap = spec_.final_logit_softcap;
-            lhc.topk_k              = 128u;
-            blocks::LmHeadWeights lhw{};
-            lhw.output_norm_w_f32 = ranks_[r].output_norm_w;
-            lhw.W_lm_head         = w_lm;
-            ranks_[r].lm_head     = blocks::LmHeadBlock(lhc, lhw);
-            if (auto st = ranks_[r].lm_head.validate(); !st.ok()) return st;
         }
     }
 
@@ -2016,11 +2334,11 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 core::ErrorCode::CorruptFormat,
                 "NemotronHMoeRunner: missing attn_norm.weight on layer " + std::to_string(l));
         }
-        if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_pnorm, f32_buf, raw_buf); !st.ok()) return st;
+        if (auto st = read_prefetched_f32(*t_pnorm, f32_buf); !st.ok()) return st;
         for (uint32_t r = 0u; r < ws; ++r) {
             ranks_[r].layers[l].kind      = kind;
             ranks_[r].layers[l].sub_index = sub_i;
-            if (auto st = upload_f32_vec(ranks_[r], f32_buf, ranks_[r].layers[l].pre_norm_w_f32); !st.ok()) {
+            if (auto st = upload_f32_vec(r, ranks_[r], f32_buf, ranks_[r].layers[l].pre_norm_w_f32); !st.ok()) {
                 return st;
             }
         }
@@ -2052,73 +2370,83 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             const uint32_t bc_g     = n_grp_g * d_st;
 
             // Load ssm_in.weight and gather 5 slices [z_r, x_r, B_r, C_r, dt_r] per rank
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_in, raw_buf); !st.ok()) return st;
             std::vector<kernels::WeightTensor> w_in_ranks(ws);
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const auto& ms = ranks_[r].mamba_shard;
-                if (ws == 1u) {
-                    if (auto st = repack_and_upload_vram(
-                            ranks_[r], raw_buf, 0u, ms.proj_dim_local, H, in_q, w_in_ranks[r]); !st.ok()) {
-                        return st;
-                    }
-                } else {
-                    slice_buf.resize(static_cast<size_t>(ms.proj_dim_local) * row_b_in);
-                    size_t dst_row = 0u;
-                    auto copy_rows = [&](uint32_t src_start, uint32_t count) {
-                        std::memcpy(
-                            slice_buf.data() + dst_row * row_b_in,
-                            raw_buf.data() + static_cast<size_t>(src_start) * row_b_in,
-                            static_cast<size_t>(count) * row_b_in);
-                        dst_row += count;
-                    };
-                    copy_rows(ms.d_inner_start, ms.d_inner_local);                         // z_r
-                    copy_rows(d_in_g + ms.d_inner_start, ms.d_inner_local);                // x_r
-                    copy_rows(2u * d_in_g + ms.group_start * d_st, ms.n_groups_local * d_st);         // B_r
-                    copy_rows(2u * d_in_g + bc_g + ms.group_start * d_st, ms.n_groups_local * d_st);  // C_r
-                    copy_rows(2u * d_in_g + 2u * bc_g + ms.head_start, ms.n_heads_local);             // dt_r
-                    if (auto st = repack_and_upload_vram(
-                            ranks_[r], slice_buf, 0u, ms.proj_dim_local, H, in_q, w_in_ranks[r]); !st.ok()) {
-                        return st;
+            {
+                auto pres = pop_prefetched(*t_in);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                const auto raw_view = guard.view();
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const auto& ms = ranks_[r].mamba_shard;
+                    if (ws == 1u) {
+                        if (auto st = repack_and_upload_vram(
+                                r, ranks_[r], raw_view, 0u, ms.proj_dim_local, H, in_q, w_in_ranks[r]); !st.ok()) {
+                            return st;
+                        }
+                    } else {
+                        slice_buf.resize(static_cast<size_t>(ms.proj_dim_local) * row_b_in);
+                        size_t dst_row = 0u;
+                        auto copy_rows = [&](uint32_t src_start, uint32_t count) {
+                            std::memcpy(
+                                slice_buf.data() + dst_row * row_b_in,
+                                raw_view.data() + static_cast<size_t>(src_start) * row_b_in,
+                                static_cast<size_t>(count) * row_b_in);
+                            dst_row += count;
+                        };
+                        copy_rows(ms.d_inner_start, ms.d_inner_local);
+                        copy_rows(d_in_g + ms.d_inner_start, ms.d_inner_local);
+                        copy_rows(2u * d_in_g + ms.group_start * d_st, ms.n_groups_local * d_st);
+                        copy_rows(2u * d_in_g + bc_g + ms.group_start * d_st, ms.n_groups_local * d_st);
+                        copy_rows(2u * d_in_g + 2u * bc_g + ms.head_start, ms.n_heads_local);
+                        if (auto st = repack_and_upload_vram(
+                                r, ranks_[r], slice_buf, 0u, ms.proj_dim_local, H, in_q, w_in_ranks[r]); !st.ok()) {
+                            return st;
+                        }
                     }
                 }
             }
 
             // Load ssm_out.weight [d_inner_g, H] -> col-slice [d_inner_start, +d_inner_local)
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_outm, raw_buf); !st.ok()) return st;
             std::vector<kernels::WeightTensor> w_out_ranks(ws);
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const auto& ms = ranks_[r].mamba_shard;
-                kernels::QuantId eff_q = out_mq;
-                if (ws == 1u) {
-                    if (auto st = repack_and_upload_vram(
-                            ranks_[r], raw_buf, 0u, H, d_in_g, out_mq, w_out_ranks[r]); !st.ok()) {
-                        return st;
-                    }
-                } else {
-                    if (auto st = extract_col_slice_raw(
-                            raw_buf, H, d_in_g, ms.d_inner_start, ms.d_inner_local,
-                            out_mq, eff_q, slice_buf); !st.ok()) {
-                        return st;
-                    }
-                    if (auto st = repack_and_upload_vram(
-                            ranks_[r], slice_buf, 0u, H, ms.d_inner_local, eff_q, w_out_ranks[r]); !st.ok()) {
-                        return st;
+            {
+                auto pres = pop_prefetched(*t_outm);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                const auto raw_view = guard.view();
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const auto& ms = ranks_[r].mamba_shard;
+                    kernels::QuantId eff_q = out_mq;
+                    if (ws == 1u) {
+                        if (auto st = repack_and_upload_vram(
+                                r, ranks_[r], raw_view, 0u, H, d_in_g, out_mq, w_out_ranks[r]); !st.ok()) {
+                            return st;
+                        }
+                    } else {
+                        if (auto st = extract_col_slice_raw(
+                                raw_view, H, d_in_g, ms.d_inner_start, ms.d_inner_local,
+                                out_mq, eff_q, slice_buf); !st.ok()) {
+                            return st;
+                        }
+                        if (auto st = repack_and_upload_vram(
+                                r, ranks_[r], slice_buf, 0u, H, ms.d_inner_local, eff_q, w_out_ranks[r]); !st.ok()) {
+                            return st;
+                        }
                     }
                 }
             }
 
             // Load conv1d.weight [d_conv, conv_dim_g] -> gather 3 slices [x_r, B_r, C_r]
             std::vector<float> cw_all, cb_all, a_all, d_all, dtb_all, sn_all;
-            if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_cw, cw_all, raw_buf); !st.ok()) return st;
+            if (auto st = read_prefetched_f32(*t_cw, cw_all); !st.ok()) return st;
             if (t_cb != nullptr) {
-                if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_cb, cb_all, raw_buf); !st.ok()) return st;
+                if (auto st = read_prefetched_f32(*t_cb, cb_all); !st.ok()) return st;
             }
-            if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_a, a_all, raw_buf); !st.ok()) return st;
-            if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_d, d_all, raw_buf); !st.ok()) return st;
+            if (auto st = read_prefetched_f32(*t_a, a_all); !st.ok()) return st;
+            if (auto st = read_prefetched_f32(*t_d, d_all); !st.ok()) return st;
             if (t_dtb != nullptr) {
-                if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_dtb, dtb_all, raw_buf); !st.ok()) return st;
+                if (auto st = read_prefetched_f32(*t_dtb, dtb_all); !st.ok()) return st;
             }
-            if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_sn, sn_all, raw_buf); !st.ok()) return st;
+            if (auto st = read_prefetched_f32(*t_sn, sn_all); !st.ok()) return st;
 
             for (uint32_t r = 0u; r < ws; ++r) {
                 auto& rs = ranks_[r];
@@ -2139,7 +2467,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 blocks::RecurrentBlockWeights rw{};
                 rw.W_in  = w_in_ranks[r];
                 rw.W_out = w_out_ranks[r];
-                if (auto st = upload_f32_vec(rs, cw_r, rw.conv_w_f32); !st.ok()) return st;
+                if (auto st = upload_f32_vec(r, rs, cw_r, rw.conv_w_f32); !st.ok()) return st;
                 if (!cb_all.empty()) {
                     std::vector<float> cb_r;
                     cb_r.reserve(ms.conv_dim_local);
@@ -2150,18 +2478,18 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                     append_cb(ms.d_inner_start, ms.d_inner_local);
                     append_cb(d_in_g + ms.group_start * d_st, ms.n_groups_local * d_st);
                     append_cb(d_in_g + bc_g + ms.group_start * d_st, ms.n_groups_local * d_st);
-                    if (auto st = upload_f32_vec(rs, cb_r, rw.conv_bias_f32); !st.ok()) return st;
+                    if (auto st = upload_f32_vec(r, rs, cb_r, rw.conv_bias_f32); !st.ok()) return st;
                 }
                 if (auto st = upload_f32_vec(
-                        rs, std::span<const float>(a_all.data() + ms.head_start, ms.n_heads_local), rw.A_f32); !st.ok()) return st;
+                        r, rs, std::span<const float>(a_all.data() + ms.head_start, ms.n_heads_local), rw.A_f32); !st.ok()) return st;
                 if (auto st = upload_f32_vec(
-                        rs, std::span<const float>(d_all.data() + ms.head_start, ms.n_heads_local), rw.D_f32); !st.ok()) return st;
+                        r, rs, std::span<const float>(d_all.data() + ms.head_start, ms.n_heads_local), rw.D_f32); !st.ok()) return st;
                 if (!dtb_all.empty()) {
                     if (auto st = upload_f32_vec(
-                            rs, std::span<const float>(dtb_all.data() + ms.head_start, ms.n_heads_local), rw.dt_bias_f32); !st.ok()) return st;
+                            r, rs, std::span<const float>(dtb_all.data() + ms.head_start, ms.n_heads_local), rw.dt_bias_f32); !st.ok()) return st;
                 }
                 if (auto st = upload_f32_vec(
-                        rs, std::span<const float>(sn_all.data() + ms.d_inner_start, ms.d_inner_local), rw.norm_w_f32); !st.ok()) return st;
+                        r, rs, std::span<const float>(sn_all.data() + ms.d_inner_start, ms.d_inner_local), rw.norm_w_f32); !st.ok()) return st;
 
                 blocks::RecurrentBlockConfig rc{};
                 rc.layer_idx           = l;
@@ -2202,17 +2530,17 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             }
 
             std::vector<float> rtr_w, rtr_b;
-            if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_rtr, rtr_w, raw_buf); !st.ok()) return st;
+            if (auto st = read_prefetched_f32(*t_rtr, rtr_w); !st.ok()) return st;
             if (t_rb != nullptr) {
-                if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_rb, rtr_b, raw_buf); !st.ok()) return st;
+                if (auto st = read_prefetched_f32(*t_rb, rtr_b); !st.ok()) return st;
             }
 
             std::vector<const float*> rtr_w_dev(ws, nullptr);
             std::vector<const float*> rtr_b_dev(ws, nullptr);
             for (uint32_t r = 0u; r < ws; ++r) {
-                if (auto st = upload_f32_vec(ranks_[r], rtr_w, rtr_w_dev[r]); !st.ok()) return st;
+                if (auto st = upload_f32_vec(r, ranks_[r], rtr_w, rtr_w_dev[r]); !st.ok()) return st;
                 if (!rtr_b.empty()) {
-                    if (auto st = upload_f32_vec(ranks_[r], rtr_b, rtr_b_dev[r]); !st.ok()) return st;
+                    if (auto st = upload_f32_vec(r, ranks_[r], rtr_b, rtr_b_dev[r]); !st.ok()) return st;
                 }
             }
 
@@ -2221,34 +2549,42 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             if (moe_has_shexp[m]) {
                 const auto* t_shu = gguf.find_tensor(make_layer_name(l, "ffn_up_shexp.weight"));
                 const auto* t_shd = gguf.find_tensor(make_layer_name(l, "ffn_down_shexp.weight"));
-                if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_shu, raw_buf); !st.ok()) return st;
-                for (uint32_t r = 0u; r < ws; ++r) {
-                    const auto& ms = moe_layer_shards[m][r];
-                    if (auto st = repack_and_upload_vram(
-                            ranks_[r], raw_buf, ms.shared_ffn_offset,
-                            ms.shared_ffn_offset + ms.shared_ffn_local, H,
-                            moe_sh_up_quants[m], sh_up_ranks[r]); !st.ok()) {
-                        return st;
+                {
+                    auto pres = pop_prefetched(*t_shu);
+                    if (!pres.ok()) return pres.status();
+                    ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                    for (uint32_t r = 0u; r < ws; ++r) {
+                        const auto& ms = moe_layer_shards[m][r];
+                        if (auto st = repack_and_upload_vram(
+                                r, ranks_[r], guard.view(), ms.shared_ffn_offset,
+                                ms.shared_ffn_offset + ms.shared_ffn_local, H,
+                                moe_sh_up_quants[m], sh_up_ranks[r]); !st.ok()) {
+                            return st;
+                        }
                     }
                 }
-                if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_shd, raw_buf); !st.ok()) return st;
-                for (uint32_t r = 0u; r < ws; ++r) {
-                    const auto& ms = moe_layer_shards[m][r];
-                    kernels::QuantId eff_q = moe_sh_dn_quants[m];
-                    if (ws == 1u) {
-                        if (auto st = repack_and_upload_vram(
-                                ranks_[r], raw_buf, 0u, H, shared_ffn_, eff_q, sh_dn_ranks[r]); !st.ok()) {
-                            return st;
-                        }
-                    } else {
-                        if (auto st = extract_col_slice_raw(
-                                raw_buf, H, shared_ffn_, ms.shared_ffn_offset, ms.shared_ffn_local,
-                                moe_sh_dn_quants[m], eff_q, slice_buf); !st.ok()) {
-                            return st;
-                        }
-                        if (auto st = repack_and_upload_vram(
-                                ranks_[r], slice_buf, 0u, H, ms.shared_ffn_local, eff_q, sh_dn_ranks[r]); !st.ok()) {
-                            return st;
+                {
+                    auto pres = pop_prefetched(*t_shd);
+                    if (!pres.ok()) return pres.status();
+                    ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                    for (uint32_t r = 0u; r < ws; ++r) {
+                        const auto& ms = moe_layer_shards[m][r];
+                        kernels::QuantId eff_q = moe_sh_dn_quants[m];
+                        if (ws == 1u) {
+                            if (auto st = repack_and_upload_vram(
+                                    r, ranks_[r], guard.view(), 0u, H, shared_ffn_, eff_q, sh_dn_ranks[r]); !st.ok()) {
+                                return st;
+                            }
+                        } else {
+                            if (auto st = extract_col_slice_raw(
+                                    guard.view(), H, shared_ffn_, ms.shared_ffn_offset, ms.shared_ffn_local,
+                                    moe_sh_dn_quants[m], eff_q, slice_buf); !st.ok()) {
+                                return st;
+                            }
+                            if (auto st = repack_and_upload_vram(
+                                    r, ranks_[r], slice_buf, 0u, H, ms.shared_ffn_local, eff_q, sh_dn_ranks[r]); !st.ok()) {
+                                return st;
+                            }
                         }
                     }
                 }
@@ -2258,7 +2594,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 param_count_acc += 2ull * static_cast<uint64_t>(H) * shared_ffn_;
             }
 
-            // Routed experts: stream per-expert slices into VRAM or pinned host RAM
+            // Routed experts: stream prefetched per-expert slices into VRAM (pinned async H2D) or pinned host RAM
             const kernels::QuantId up_q = moe_up_quants[m];
             const kernels::QuantId dn_q = moe_dn_quants[m];
             const size_t up_exp_raw_b = static_cast<size_t>(t_up->byte_size / n_experts_);
@@ -2266,91 +2602,95 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
 
             std::vector<std::vector<kernels::WeightTensor>> rank_up_wts(ws, std::vector<kernels::WeightTensor>(n_experts_));
             std::vector<std::vector<kernels::WeightTensor>> rank_dn_wts(ws, std::vector<kernels::WeightTensor>(n_experts_));
+            constexpr uint32_t kExpertBatch = 24u;
 
-            // Read up_exps once for this layer (trait-driven compact tail packing saves ~1.0-1.2 GiB!)
+            // Consume prefetched up_exps (trait-driven compact tail packing)
             {
                 const auto tr0 = std::chrono::steady_clock::now();
-                if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_up, raw_buf); !st.ok()) return st;
+                auto pres = pop_prefetched(*t_up);
                 moe_read_ms += ms_between(tr0, std::chrono::steady_clock::now());
-            }
-            constexpr uint32_t kExpertBatch = 32u;
-            const uint32_t hw_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
-            for (uint32_t r = 0u; r < ws; ++r) {
-                auto& rs         = ranks_[r];
-                const auto& ms   = moe_layer_shards[m][r];
-                const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
-                const uint64_t up_rb     = kernels::repacked_compact_matrix_bytes(up_q, ms.expert_ffn_local, H);
-                const uint64_t up_stride = align_up_256(up_rb);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                const auto raw_view = guard.view();
 
-                // Pre-assign contiguous VRAM slab indices + exact pinned host offsets (ONLY host experts + 1 free swap slot)
-                std::vector<int32_t>  vram_idx(n_experts_, -1);
-                std::vector<uint64_t> host_off(n_experts_, UINT64_MAX);
-                uint32_t vc = 0u;
-                for (uint32_t e = 0u; e < n_experts_; ++e) {
-                    if (rank_exp_in_host[r][m][e] == 0u) {
-                        vram_idx[e] = static_cast<int32_t>(vc++);
-                    } else {
-                        host_off[e] = rank_host_moe_cursor[r];
-                        rank_host_moe_cursor[r] += up_stride;
-                    }
-                }
-                if (dyn_m) {
-                    const uint64_t free_off = rank_host_moe_cursor[r];
-                    rank_host_moe_cursor[r] += up_stride;
-                    if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
-                        return core::Status::Error(
-                            core::ErrorCode::OutOfMemory,
-                            "NemotronHMoeRunner: pinned MoE host pool overflow on up_exps swap slot");
-                    }
-                    rs.moe_swap_free_up_host[m] = rs.host_moe_pinned_.host_as<uint8_t>() + free_off;
-                    rs.moe_swap_free_up_dev[m]  = rs.host_moe_pinned_.device_as<uint8_t>() + free_off;
-                } else if (vc < n_experts_) {
-                    if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
-                        return core::Status::Error(
-                            core::ErrorCode::OutOfMemory,
-                            "NemotronHMoeRunner: pinned MoE host pool overflow on up_exps");
-                    }
-                }
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    auto& rs         = ranks_[r];
+                    const auto& ms   = moe_layer_shards[m][r];
+                    const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
+                    const uint64_t up_rb     = kernels::repacked_compact_matrix_bytes(up_q, ms.expert_ffn_local, H);
+                    const uint64_t up_stride = align_up_256(up_rb);
 
-                // Allocate ONE contiguous VRAM slab for all VRAM-resident experts in layer m
-                uint8_t* vram_slab_dev = nullptr;
-                if (vc > 0u) {
-                    auto d_res = rs.arena.alloc_static_weight(static_cast<uint64_t>(vc) * up_stride, kAlign256);
-                    if (!d_res.ok()) return d_res.status();
-                    vram_slab_dev = static_cast<uint8_t*>(d_res.value().ptr);
-                }
-
-                std::vector<float> expert_w_scales(n_experts_, 1.0f);
-                uint8_t* const host_base = rs.host_moe_pinned_.valid()
-                    ? rs.host_moe_pinned_.host_as<uint8_t>()
-                    : nullptr;
-                for (uint32_t e_beg = 0u; e_beg < n_experts_; e_beg += kExpertBatch) {
-                    const uint32_t e_end = std::min<uint32_t>(n_experts_, e_beg + kExpertBatch);
-                    int32_t  batch_vram_first = -1;
-                    uint32_t batch_vram_cnt   = 0u;
-                    for (uint32_t e = e_beg; e < e_end; ++e) {
-                        if (vram_idx[e] >= 0) {
-                            if (batch_vram_first < 0) batch_vram_first = vram_idx[e];
-                            ++batch_vram_cnt;
+                    std::vector<int32_t>  vram_idx(n_experts_, -1);
+                    std::vector<uint64_t> host_off(n_experts_, UINT64_MAX);
+                    uint32_t vc = 0u;
+                    for (uint32_t e = 0u; e < n_experts_; ++e) {
+                        if (rank_exp_in_host[r][m][e] == 0u) {
+                            vram_idx[e] = static_cast<int32_t>(vc++);
+                        } else {
+                            host_off[e] = rank_host_moe_cursor[r];
+                            rank_host_moe_cursor[r] += up_stride;
                         }
                     }
-                    if (batch_vram_cnt > 0u) {
-                        vram_stage_buf.resize(static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(up_stride));
+                    if (dyn_m) {
+                        const uint64_t free_off = rank_host_moe_cursor[r];
+                        rank_host_moe_cursor[r] += up_stride;
+                        if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
+                            return core::Status::Error(
+                                core::ErrorCode::OutOfMemory,
+                                "NemotronHMoeRunner: pinned MoE host pool overflow on up_exps swap slot");
+                        }
+                        rs.moe_swap_free_up_host[m] = rs.host_moe_pinned_.host_as<uint8_t>() + free_off;
+                        rs.moe_swap_free_up_dev[m]  = rs.host_moe_pinned_.device_as<uint8_t>() + free_off;
+                    } else if (vc < n_experts_) {
+                        if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
+                            return core::Status::Error(
+                                core::ErrorCode::OutOfMemory,
+                                "NemotronHMoeRunner: pinned MoE host pool overflow on up_exps");
+                        }
                     }
-                    const uint32_t chunk_n   = e_end - e_beg;
-                    const uint32_t n_workers = (chunk_n >= 2u && hw_threads >= 2u)
-                        ? std::min<uint32_t>(8u, std::min<uint32_t>(chunk_n, hw_threads))
-                        : 1u;
-                    std::vector<core::Status> worker_status(n_workers, core::Status::Ok());
-                    auto run_worker = [&](uint32_t tid) {
-                        for (uint32_t e = e_beg + tid; e < e_end; e += n_workers) {
-                            const auto exp_span = std::span<const uint8_t>(
-                                raw_buf.data() + static_cast<size_t>(e) * up_exp_raw_b, up_exp_raw_b);
+
+                    uint8_t* vram_slab_dev = nullptr;
+                    if (vc > 0u) {
+                        auto d_res = rs.arena.alloc_static_weight(static_cast<uint64_t>(vc) * up_stride, kAlign256);
+                        if (!d_res.ok()) return d_res.status();
+                        vram_slab_dev = static_cast<uint8_t*>(d_res.value().ptr);
+                    }
+
+                    std::vector<float> expert_w_scales(n_experts_, 1.0f);
+                    uint8_t* const host_base = rs.host_moe_pinned_.valid()
+                        ? rs.host_moe_pinned_.host_as<uint8_t>()
+                        : nullptr;
+                    for (uint32_t e_beg = 0u; e_beg < n_experts_; e_beg += kExpertBatch) {
+                        const uint32_t e_end = std::min<uint32_t>(n_experts_, e_beg + kExpertBatch);
+                        int32_t  batch_vram_first = -1;
+                        uint32_t batch_vram_cnt   = 0u;
+                        for (uint32_t e = e_beg; e < e_end; ++e) {
+                            if (vram_idx[e] >= 0) {
+                                if (batch_vram_first < 0) batch_vram_first = vram_idx[e];
+                                ++batch_vram_cnt;
+                            }
+                        }
+                        const size_t batch_bytes = static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(up_stride);
+                        uint32_t pin_slot = 0u;
+                        uint8_t* stage_base = nullptr;
+                        if (batch_vram_cnt > 0u) {
+                            stage_base = uploader.acquire_direct_slot(r, batch_bytes, pin_slot);
+                            if (stage_base == nullptr) {
+                                vram_stage_buf.resize(batch_bytes);
+                                stage_base = vram_stage_buf.data();
+                            }
+                        }
+                        const uint32_t chunk_n = e_end - e_beg;
+                        std::vector<core::Status> item_status(chunk_n, core::Status::Ok());
+                        const auto trp0 = std::chrono::steady_clock::now();
+                        worker_pool.parallel_for(chunk_n, [&](uint32_t local_i) {
+                            const uint32_t e = e_beg + local_i;
+                            const auto exp_span = raw_view.subspan(
+                                static_cast<size_t>(e) * up_exp_raw_b, up_exp_raw_b);
                             uint8_t* dst_ptr = nullptr;
                             if (vram_idx[e] >= 0) {
                                 const uint32_t local_vi = static_cast<uint32_t>(vram_idx[e] - batch_vram_first);
-                                dst_ptr = vram_stage_buf.data() +
-                                          static_cast<size_t>(local_vi) * static_cast<size_t>(up_stride);
+                                dst_ptr = stage_base + static_cast<size_t>(local_vi) * static_cast<size_t>(up_stride);
                             } else {
                                 dst_ptr = host_base + host_off[e];
                             }
@@ -2360,156 +2700,155 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                                 ms.expert_ffn_offset + ms.expert_ffn_local, H,
                                 std::span<uint8_t>(dst_ptr, static_cast<size_t>(up_rb)), &w_scale);
                             if (!st.ok()) {
-                                worker_status[tid] = std::move(st);
+                                item_status[local_i] = std::move(st);
                                 return;
                             }
                             if (up_stride > up_rb) {
                                 std::memset(dst_ptr + up_rb, 0, static_cast<size_t>(up_stride - up_rb));
                             }
                             expert_w_scales[e] = w_scale;
+                        });
+                        moe_repack_ms += ms_between(trp0, std::chrono::steady_clock::now());
+                        for (const auto& wst : item_status) {
+                            if (!wst.ok()) return wst;
                         }
-                    };
-                    const auto trp0 = std::chrono::steady_clock::now();
-                    if (n_workers == 1u) {
-                        run_worker(0u);
-                    } else {
-                        std::vector<std::thread> threads;
-                        threads.reserve(n_workers);
-                        for (uint32_t tid = 0u; tid < n_workers; ++tid) {
-                            threads.emplace_back(run_worker, tid);
-                        }
-                        for (auto& th : threads) {
-                            th.join();
+                        if (batch_vram_cnt > 0u) {
+                            const auto th0 = std::chrono::steady_clock::now();
+                            void* dst_dev = vram_slab_dev +
+                                            static_cast<size_t>(batch_vram_first) * static_cast<size_t>(up_stride);
+                            if (stage_base != vram_stage_buf.data()) {
+                                if (auto st = uploader.commit_direct_slot(r, pin_slot, dst_dev, batch_bytes); !st.ok()) {
+                                    return st;
+                                }
+                            } else {
+                                if (auto st = uploader.upload_from_host(r, dst_dev, stage_base, batch_bytes); !st.ok()) {
+                                    return st;
+                                }
+                            }
+                            moe_h2d_ms += ms_between(th0, std::chrono::steady_clock::now());
                         }
                     }
-                    moe_repack_ms += ms_between(trp0, std::chrono::steady_clock::now());
-                    for (const auto& wst : worker_status) {
-                        if (!wst.ok()) return wst;
-                    }
-                    if (batch_vram_cnt > 0u) {
-                        const auto th0 = std::chrono::steady_clock::now();
-                        void* dst_dev = vram_slab_dev +
-                                        static_cast<size_t>(batch_vram_first) * static_cast<size_t>(up_stride);
-                        if (auto st = upload_bytes_to_device(
-                                rs.device_id, dst_dev, vram_stage_buf.data(),
-                                static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(up_stride)); !st.ok()) {
-                            return st;
-                        }
-                        moe_h2d_ms += ms_between(th0, std::chrono::steady_clock::now());
-                    }
-                }
 
-                const uint8_t* const host_dev_base = rs.host_moe_pinned_.valid()
-                    ? rs.host_moe_pinned_.device_as<uint8_t>()
-                    : nullptr;
-                for (uint32_t e = 0u; e < n_experts_; ++e) {
-                    const float w_scale = expert_w_scales[e];
-                    if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
-                        all_fp8_w_scales_finite_ = false;
-                    }
-                    const void* dev_ptr = nullptr;
-                    if (vram_idx[e] >= 0) {
-                        void* dptr = vram_slab_dev + static_cast<size_t>(vram_idx[e]) * static_cast<size_t>(up_stride);
-                        dev_ptr = dptr;
-                        if (dyn_m) {
-                            const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
-                            if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_up_dev[m].size()) {
-                                rs.moe_vram_slot_up_dev[m][static_cast<size_t>(slot)] = dptr;
+                    const uint8_t* const host_dev_base = rs.host_moe_pinned_.valid()
+                        ? rs.host_moe_pinned_.device_as<uint8_t>()
+                        : nullptr;
+                    for (uint32_t e = 0u; e < n_experts_; ++e) {
+                        const float w_scale = expert_w_scales[e];
+                        if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
+                            all_fp8_w_scales_finite_ = false;
+                        }
+                        const void* dev_ptr = nullptr;
+                        if (vram_idx[e] >= 0) {
+                            void* dptr = vram_slab_dev + static_cast<size_t>(vram_idx[e]) * static_cast<size_t>(up_stride);
+                            dev_ptr = dptr;
+                            if (dyn_m) {
+                                const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
+                                if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_up_dev[m].size()) {
+                                    rs.moe_vram_slot_up_dev[m][static_cast<size_t>(slot)] = dptr;
+                                }
+                            }
+                        } else {
+                            void* h_dst       = host_base + host_off[e];
+                            const void* h_dev = host_dev_base + host_off[e];
+                            dev_ptr           = h_dev;
+                            if (dyn_m) {
+                                rs.moe_host_up_host[m][e] = h_dst;
+                                rs.moe_host_up_dev[m][e]  = h_dev;
                             }
                         }
-                    } else {
-                        void* h_dst       = host_base + host_off[e];
-                        const void* h_dev = host_dev_base + host_off[e];
-                        dev_ptr           = h_dev;
-                        if (dyn_m) {
-                            rs.moe_host_up_host[m][e] = h_dst;
-                            rs.moe_host_up_dev[m][e]  = h_dev;
-                        }
+                        auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, ms.expert_ffn_local, H, up_q);
+                        wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
+                        rank_up_wts[r][e] = wt;
                     }
-                    auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, ms.expert_ffn_local, H, up_q);
-                    wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
-                    rank_up_wts[r][e] = wt;
                 }
             }
 
-            // Read down_exps once for this layer (trait-driven compact tail packing)
+            // Consume prefetched down_exps (trait-driven compact tail packing)
             {
                 const auto tr0 = std::chrono::steady_clock::now();
-                if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_dn, raw_buf); !st.ok()) return st;
+                auto pres = pop_prefetched(*t_dn);
                 moe_read_ms += ms_between(tr0, std::chrono::steady_clock::now());
-            }
-            for (uint32_t r = 0u; r < ws; ++r) {
-                auto& rs         = ranks_[r];
-                const auto& ms   = moe_layer_shards[m][r];
-                const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
-                const kernels::QuantId dn_eff_q = effective_col_slice_quant(
-                    dn_q, ms.expert_ffn_offset, ms.expert_ffn_local);
-                const uint64_t dn_rb     = kernels::repacked_compact_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local);
-                const uint64_t dn_stride = align_up_256(dn_rb);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                const auto raw_view = guard.view();
 
-                std::vector<int32_t>  vram_idx(n_experts_, -1);
-                std::vector<uint64_t> host_off(n_experts_, UINT64_MAX);
-                uint32_t vc = 0u;
-                for (uint32_t e = 0u; e < n_experts_; ++e) {
-                    if (rank_exp_in_host[r][m][e] == 0u) {
-                        vram_idx[e] = static_cast<int32_t>(vc++);
-                    } else {
-                        host_off[e] = rank_host_moe_cursor[r];
-                        rank_host_moe_cursor[r] += dn_stride;
-                    }
-                }
-                if (dyn_m) {
-                    const uint64_t free_off = rank_host_moe_cursor[r];
-                    rank_host_moe_cursor[r] += dn_stride;
-                    if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
-                        return core::Status::Error(
-                            core::ErrorCode::OutOfMemory,
-                            "NemotronHMoeRunner: pinned MoE host pool overflow on down_exps swap slot");
-                    }
-                    rs.moe_swap_free_dn_host[m] = rs.host_moe_pinned_.host_as<uint8_t>() + free_off;
-                    rs.moe_swap_free_dn_dev[m]  = rs.host_moe_pinned_.device_as<uint8_t>() + free_off;
-                } else if (vc < n_experts_) {
-                    if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
-                        return core::Status::Error(
-                            core::ErrorCode::OutOfMemory,
-                            "NemotronHMoeRunner: pinned MoE host pool overflow on down_exps");
-                    }
-                }
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    auto& rs         = ranks_[r];
+                    const auto& ms   = moe_layer_shards[m][r];
+                    const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
+                    const kernels::QuantId dn_eff_q = effective_col_slice_quant(
+                        dn_q, ms.expert_ffn_offset, ms.expert_ffn_local);
+                    const uint64_t dn_rb     = kernels::repacked_compact_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local);
+                    const uint64_t dn_stride = align_up_256(dn_rb);
 
-                uint8_t* vram_slab_dev = nullptr;
-                if (vc > 0u) {
-                    auto d_res = rs.arena.alloc_static_weight(static_cast<uint64_t>(vc) * dn_stride, kAlign256);
-                    if (!d_res.ok()) return d_res.status();
-                    vram_slab_dev = static_cast<uint8_t*>(d_res.value().ptr);
-                }
-
-                std::vector<float> expert_w_scales(n_experts_, 1.0f);
-                uint8_t* const host_base = rs.host_moe_pinned_.valid()
-                    ? rs.host_moe_pinned_.host_as<uint8_t>()
-                    : nullptr;
-                for (uint32_t e_beg = 0u; e_beg < n_experts_; e_beg += kExpertBatch) {
-                    const uint32_t e_end = std::min<uint32_t>(n_experts_, e_beg + kExpertBatch);
-                    int32_t  batch_vram_first = -1;
-                    uint32_t batch_vram_cnt   = 0u;
-                    for (uint32_t e = e_beg; e < e_end; ++e) {
-                        if (vram_idx[e] >= 0) {
-                            if (batch_vram_first < 0) batch_vram_first = vram_idx[e];
-                            ++batch_vram_cnt;
+                    std::vector<int32_t>  vram_idx(n_experts_, -1);
+                    std::vector<uint64_t> host_off(n_experts_, UINT64_MAX);
+                    uint32_t vc = 0u;
+                    for (uint32_t e = 0u; e < n_experts_; ++e) {
+                        if (rank_exp_in_host[r][m][e] == 0u) {
+                            vram_idx[e] = static_cast<int32_t>(vc++);
+                        } else {
+                            host_off[e] = rank_host_moe_cursor[r];
+                            rank_host_moe_cursor[r] += dn_stride;
                         }
                     }
-                    if (batch_vram_cnt > 0u) {
-                        vram_stage_buf.resize(static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(dn_stride));
+                    if (dyn_m) {
+                        const uint64_t free_off = rank_host_moe_cursor[r];
+                        rank_host_moe_cursor[r] += dn_stride;
+                        if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
+                            return core::Status::Error(
+                                core::ErrorCode::OutOfMemory,
+                                "NemotronHMoeRunner: pinned MoE host pool overflow on down_exps swap slot");
+                        }
+                        rs.moe_swap_free_dn_host[m] = rs.host_moe_pinned_.host_as<uint8_t>() + free_off;
+                        rs.moe_swap_free_dn_dev[m]  = rs.host_moe_pinned_.device_as<uint8_t>() + free_off;
+                    } else if (vc < n_experts_) {
+                        if (!rs.host_moe_pinned_.valid() || rank_host_moe_cursor[r] > rs.host_moe_pinned_.size_bytes()) {
+                            return core::Status::Error(
+                                core::ErrorCode::OutOfMemory,
+                                "NemotronHMoeRunner: pinned MoE host pool overflow on down_exps");
+                        }
                     }
-                    const uint32_t chunk_n   = e_end - e_beg;
-                    const uint32_t n_workers = (chunk_n >= 2u && hw_threads >= 2u)
-                        ? std::min<uint32_t>(8u, std::min<uint32_t>(chunk_n, hw_threads))
-                        : 1u;
-                    std::vector<core::Status> worker_status(n_workers, core::Status::Ok());
-                    auto run_worker = [&](uint32_t tid) {
-                        std::vector<uint8_t> local_slice_buf;
-                        for (uint32_t e = e_beg + tid; e < e_end; e += n_workers) {
-                            const auto exp_span = std::span<const uint8_t>(
-                                raw_buf.data() + static_cast<size_t>(e) * dn_exp_raw_b, dn_exp_raw_b);
+
+                    uint8_t* vram_slab_dev = nullptr;
+                    if (vc > 0u) {
+                        auto d_res = rs.arena.alloc_static_weight(static_cast<uint64_t>(vc) * dn_stride, kAlign256);
+                        if (!d_res.ok()) return d_res.status();
+                        vram_slab_dev = static_cast<uint8_t*>(d_res.value().ptr);
+                    }
+
+                    std::vector<float> expert_w_scales(n_experts_, 1.0f);
+                    uint8_t* const host_base = rs.host_moe_pinned_.valid()
+                        ? rs.host_moe_pinned_.host_as<uint8_t>()
+                        : nullptr;
+                    for (uint32_t e_beg = 0u; e_beg < n_experts_; e_beg += kExpertBatch) {
+                        const uint32_t e_end = std::min<uint32_t>(n_experts_, e_beg + kExpertBatch);
+                        int32_t  batch_vram_first = -1;
+                        uint32_t batch_vram_cnt   = 0u;
+                        for (uint32_t e = e_beg; e < e_end; ++e) {
+                            if (vram_idx[e] >= 0) {
+                                if (batch_vram_first < 0) batch_vram_first = vram_idx[e];
+                                ++batch_vram_cnt;
+                            }
+                        }
+                        const size_t batch_bytes = static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(dn_stride);
+                        uint32_t pin_slot = 0u;
+                        uint8_t* stage_base = nullptr;
+                        if (batch_vram_cnt > 0u) {
+                            stage_base = uploader.acquire_direct_slot(r, batch_bytes, pin_slot);
+                            if (stage_base == nullptr) {
+                                vram_stage_buf.resize(batch_bytes);
+                                stage_base = vram_stage_buf.data();
+                            }
+                        }
+                        const uint32_t chunk_n = e_end - e_beg;
+                        std::vector<core::Status> item_status(chunk_n, core::Status::Ok());
+                        const auto trp0 = std::chrono::steady_clock::now();
+                        worker_pool.parallel_for(chunk_n, [&](uint32_t local_i) {
+                            std::vector<uint8_t> local_slice_buf;
+                            const uint32_t e = e_beg + local_i;
+                            const auto exp_span = raw_view.subspan(
+                                static_cast<size_t>(e) * dn_exp_raw_b, dn_exp_raw_b);
                             std::span<const uint8_t> src_for_repack = exp_span;
                             if (ws > 1u) {
                                 kernels::QuantId eff_out = dn_q;
@@ -2517,7 +2856,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                                     exp_span, H, expert_ffn_, ms.expert_ffn_offset, ms.expert_ffn_local,
                                     dn_q, eff_out, local_slice_buf);
                                 if (!sst.ok()) {
-                                    worker_status[tid] = std::move(sst);
+                                    item_status[local_i] = std::move(sst);
                                     return;
                                 }
                                 src_for_repack = local_slice_buf;
@@ -2525,8 +2864,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                             uint8_t* dst_ptr = nullptr;
                             if (vram_idx[e] >= 0) {
                                 const uint32_t local_vi = static_cast<uint32_t>(vram_idx[e] - batch_vram_first);
-                                dst_ptr = vram_stage_buf.data() +
-                                          static_cast<size_t>(local_vi) * static_cast<size_t>(dn_stride);
+                                dst_ptr = stage_base + static_cast<size_t>(local_vi) * static_cast<size_t>(dn_stride);
                             } else {
                                 dst_ptr = host_base + host_off[e];
                             }
@@ -2535,108 +2873,99 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                                 dn_eff_q, src_for_repack, 0u, H, ms.expert_ffn_local,
                                 std::span<uint8_t>(dst_ptr, static_cast<size_t>(dn_rb)), &w_scale);
                             if (!st.ok()) {
-                                worker_status[tid] = std::move(st);
+                                item_status[local_i] = std::move(st);
                                 return;
                             }
                             if (dn_stride > dn_rb) {
                                 std::memset(dst_ptr + dn_rb, 0, static_cast<size_t>(dn_stride - dn_rb));
                             }
                             expert_w_scales[e] = w_scale;
+                        });
+                        moe_repack_ms += ms_between(trp0, std::chrono::steady_clock::now());
+                        for (const auto& wst : item_status) {
+                            if (!wst.ok()) return wst;
                         }
-                    };
-                    const auto trp0 = std::chrono::steady_clock::now();
-                    if (n_workers == 1u) {
-                        run_worker(0u);
-                    } else {
-                        std::vector<std::thread> threads;
-                        threads.reserve(n_workers);
-                        for (uint32_t tid = 0u; tid < n_workers; ++tid) {
-                            threads.emplace_back(run_worker, tid);
-                        }
-                        for (auto& th : threads) {
-                            th.join();
+                        if (batch_vram_cnt > 0u) {
+                            const auto th0 = std::chrono::steady_clock::now();
+                            void* dst_dev = vram_slab_dev +
+                                            static_cast<size_t>(batch_vram_first) * static_cast<size_t>(dn_stride);
+                            if (stage_base != vram_stage_buf.data()) {
+                                if (auto st = uploader.commit_direct_slot(r, pin_slot, dst_dev, batch_bytes); !st.ok()) {
+                                    return st;
+                                }
+                            } else {
+                                if (auto st = uploader.upload_from_host(r, dst_dev, stage_base, batch_bytes); !st.ok()) {
+                                    return st;
+                                }
+                            }
+                            moe_h2d_ms += ms_between(th0, std::chrono::steady_clock::now());
                         }
                     }
-                    moe_repack_ms += ms_between(trp0, std::chrono::steady_clock::now());
-                    for (const auto& wst : worker_status) {
-                        if (!wst.ok()) return wst;
-                    }
-                    if (batch_vram_cnt > 0u) {
-                        const auto th0 = std::chrono::steady_clock::now();
-                        void* dst_dev = vram_slab_dev +
-                                        static_cast<size_t>(batch_vram_first) * static_cast<size_t>(dn_stride);
-                        if (auto st = upload_bytes_to_device(
-                                rs.device_id, dst_dev, vram_stage_buf.data(),
-                                static_cast<size_t>(batch_vram_cnt) * static_cast<size_t>(dn_stride)); !st.ok()) {
-                            return st;
-                        }
-                        moe_h2d_ms += ms_between(th0, std::chrono::steady_clock::now());
-                    }
-                }
 
-                const uint8_t* const host_dev_base = rs.host_moe_pinned_.valid()
-                    ? rs.host_moe_pinned_.device_as<uint8_t>()
-                    : nullptr;
-                for (uint32_t e = 0u; e < n_experts_; ++e) {
-                    const float w_scale = expert_w_scales[e];
-                    if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
-                        all_fp8_w_scales_finite_ = false;
-                    }
-                    const void* dev_ptr = nullptr;
-                    if (vram_idx[e] >= 0) {
-                        void* dptr = vram_slab_dev + static_cast<size_t>(vram_idx[e]) * static_cast<size_t>(dn_stride);
-                        dev_ptr = dptr;
-                        if (dyn_m) {
-                            const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
-                            if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_dn_dev[m].size()) {
-                                rs.moe_vram_slot_dn_dev[m][static_cast<size_t>(slot)] = dptr;
+                    const uint8_t* const host_dev_base = rs.host_moe_pinned_.valid()
+                        ? rs.host_moe_pinned_.device_as<uint8_t>()
+                        : nullptr;
+                    for (uint32_t e = 0u; e < n_experts_; ++e) {
+                        const float w_scale = expert_w_scales[e];
+                        if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
+                            all_fp8_w_scales_finite_ = false;
+                        }
+                        const void* dev_ptr = nullptr;
+                        if (vram_idx[e] >= 0) {
+                            void* dptr = vram_slab_dev + static_cast<size_t>(vram_idx[e]) * static_cast<size_t>(dn_stride);
+                            dev_ptr = dptr;
+                            if (dyn_m) {
+                                const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
+                                if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_dn_dev[m].size()) {
+                                    rs.moe_vram_slot_dn_dev[m][static_cast<size_t>(slot)] = dptr;
+                                }
+                            }
+                        } else {
+                            void* h_dst       = host_base + host_off[e];
+                            const void* h_dev = host_dev_base + host_off[e];
+                            dev_ptr           = h_dev;
+                            if (dyn_m) {
+                                rs.moe_host_dn_host[m][e] = h_dst;
+                                rs.moe_host_dn_dev[m][e]  = h_dev;
                             }
                         }
-                    } else {
-                        void* h_dst       = host_base + host_off[e];
-                        const void* h_dev = host_dev_base + host_off[e];
-                        dev_ptr           = h_dev;
-                        if (dyn_m) {
-                            rs.moe_host_dn_host[m][e] = h_dst;
-                            rs.moe_host_dn_dev[m][e]  = h_dev;
-                        }
+                        auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, H, ms.expert_ffn_local, dn_eff_q);
+                        wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
+                        rank_dn_wts[r][e] = wt;
                     }
-                    auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, H, ms.expert_ffn_local, dn_eff_q);
-                    wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
-                    rank_dn_wts[r][e] = wt;
+
+                    // Build unified device pointer table + MoeBlock for this rank/layer
+                    auto tbl_res = blocks::MoeExpertPointerTable::create_in_arena(
+                        rs.arena, tp_world_.stream(r), rank_up_wts[r], rank_dn_wts[r], rank_exp_in_host[r][m]);
+                    if (!tbl_res.ok()) return tbl_res.status();
+                    rs.layers[l].moe_table = std::move(tbl_res.value());
+
+                    blocks::MoeBlockConfig mc{};
+                    mc.layer_idx             = l;
+                    mc.rank                  = r;
+                    mc.hidden_size           = H;
+                    mc.expert_ffn_local      = ms.expert_ffn_local;
+                    mc.expert_ffn_row_offset = ms.expert_ffn_offset;
+                    mc.shared_ffn_local      = moe_has_shexp[m] ? ms.shared_ffn_local : 0u;
+                    mc.shared_ffn_row_offset = moe_has_shexp[m] ? ms.shared_ffn_offset : 0u;
+                    mc.n_experts             = n_experts_;
+                    mc.top_k                 = expert_used_count_;
+                    mc.expert_up_quant       = up_q;
+                    mc.expert_down_quant     = dn_eff_q;
+                    mc.router_activation     = kernels::MoeRouterActivation::Sigmoid;
+                    mc.normalize_weights     = expert_weights_norm_;
+                    mc.weight_scale          = expert_weights_scale_;
+                    mc.max_slab_tokens       = moe_slab_tokens_;
+
+                    blocks::MoeBlockWeights mw{};
+                    mw.router_w_f32    = rtr_w_dev[r];
+                    mw.router_bias_f32 = rtr_b_dev[r];
+                    mw.experts         = rs.layers[l].moe_table.device_table();
+                    mw.shared_up       = sh_up_ranks[r];
+                    mw.shared_down     = sh_dn_ranks[r];
+                    rs.layers[l].moe   = blocks::MoeBlock(mc, mw);
+                    if (auto st = rs.layers[l].moe.validate(); !st.ok()) return st;
                 }
-
-                // Build unified device pointer table + MoeBlock for this rank/layer
-                auto tbl_res = blocks::MoeExpertPointerTable::create_in_arena(
-                    rs.arena, tp_world_.stream(r), rank_up_wts[r], rank_dn_wts[r], rank_exp_in_host[r][m]);
-                if (!tbl_res.ok()) return tbl_res.status();
-                rs.layers[l].moe_table = std::move(tbl_res.value());
-
-                blocks::MoeBlockConfig mc{};
-                mc.layer_idx             = l;
-                mc.rank                  = r;
-                mc.hidden_size           = H;
-                mc.expert_ffn_local      = ms.expert_ffn_local;
-                mc.expert_ffn_row_offset = ms.expert_ffn_offset;
-                mc.shared_ffn_local      = moe_has_shexp[m] ? ms.shared_ffn_local : 0u;
-                mc.shared_ffn_row_offset = moe_has_shexp[m] ? ms.shared_ffn_offset : 0u;
-                mc.n_experts             = n_experts_;
-                mc.top_k                 = expert_used_count_;
-                mc.expert_up_quant       = up_q;
-                mc.expert_down_quant     = dn_eff_q;
-                mc.router_activation     = kernels::MoeRouterActivation::Sigmoid;
-                mc.normalize_weights     = expert_weights_norm_;
-                mc.weight_scale          = expert_weights_scale_;
-                mc.max_slab_tokens       = moe_slab_tokens_;
-
-                blocks::MoeBlockWeights mw{};
-                mw.router_w_f32    = rtr_w_dev[r];
-                mw.router_bias_f32 = rtr_b_dev[r];
-                mw.experts         = rs.layers[l].moe_table.device_table();
-                mw.shared_up       = sh_up_ranks[r];
-                mw.shared_down     = sh_dn_ranks[r];
-                rs.layers[l].moe   = blocks::MoeBlock(mc, mw);
-                if (auto st = rs.layers[l].moe.validate(); !st.ok()) return st;
             }
             // Active routed bytes per single token = router + top_k / n_experts of repacked expert bytes across all ranks
             uint64_t layer_exp_repacked_total = 0ull;
@@ -2664,47 +2993,63 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             const kernels::QuantId vq = kernels::quant_id_from_gguf(t_v->quant_type);
             const kernels::QuantId oq = kernels::quant_id_from_gguf(t_o->quant_type);
 
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_q, raw_buf); !st.ok()) return st;
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const uint32_t s0 = ranks_[r].kv_assign.q_head_start * spec_.head_dim;
-                const uint32_t cnt = ranks_[r].kv_assign.q_head_count * spec_.head_dim;
-                if (auto st = repack_and_upload_vram(ranks_[r], raw_buf, s0, s0 + cnt, H, qq, aw_ranks[r].W_q); !st.ok()) return st;
+            {
+                auto pres = pop_prefetched(*t_q);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const uint32_t s0  = ranks_[r].kv_assign.q_head_start * spec_.head_dim;
+                    const uint32_t cnt = ranks_[r].kv_assign.q_head_count * spec_.head_dim;
+                    if (auto st = repack_and_upload_vram(r, ranks_[r], guard.view(), s0, s0 + cnt, H, qq, aw_ranks[r].W_q); !st.ok()) return st;
+                }
             }
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_k, raw_buf); !st.ok()) return st;
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const uint32_t s0 = ranks_[r].kv_assign.kv_head_start * spec_.head_dim;
-                const uint32_t cnt = ranks_[r].kv_assign.kv_head_count * spec_.head_dim;
-                if (auto st = repack_and_upload_vram(ranks_[r], raw_buf, s0, s0 + cnt, H, kq, aw_ranks[r].W_k); !st.ok()) return st;
+            {
+                auto pres = pop_prefetched(*t_k);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const uint32_t s0  = ranks_[r].kv_assign.kv_head_start * spec_.head_dim;
+                    const uint32_t cnt = ranks_[r].kv_assign.kv_head_count * spec_.head_dim;
+                    if (auto st = repack_and_upload_vram(r, ranks_[r], guard.view(), s0, s0 + cnt, H, kq, aw_ranks[r].W_k); !st.ok()) return st;
+                }
             }
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_v, raw_buf); !st.ok()) return st;
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const uint32_t s0 = ranks_[r].kv_assign.kv_head_start * spec_.head_dim;
-                const uint32_t cnt = ranks_[r].kv_assign.kv_head_count * spec_.head_dim;
-                if (auto st = repack_and_upload_vram(ranks_[r], raw_buf, s0, s0 + cnt, H, vq, aw_ranks[r].W_v); !st.ok()) return st;
+            {
+                auto pres = pop_prefetched(*t_v);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const uint32_t s0  = ranks_[r].kv_assign.kv_head_start * spec_.head_dim;
+                    const uint32_t cnt = ranks_[r].kv_assign.kv_head_count * spec_.head_dim;
+                    if (auto st = repack_and_upload_vram(r, ranks_[r], guard.view(), s0, s0 + cnt, H, vq, aw_ranks[r].W_v); !st.ok()) return st;
+                }
             }
-            if (auto st = read_gguf_tensor_raw(gguf, shard_reader, *t_o, raw_buf); !st.ok()) return st;
-            const uint32_t total_q_dim = spec_.n_head_q * spec_.head_dim;
-            for (uint32_t r = 0u; r < ws; ++r) {
-                const uint32_t s0  = ranks_[r].kv_assign.q_head_start * spec_.head_dim;
-                const uint32_t cnt = ranks_[r].kv_assign.q_head_count * spec_.head_dim;
-                kernels::QuantId eff_o = oq;
-                if (ws == 1u) {
-                    if (auto st = repack_and_upload_vram(ranks_[r], raw_buf, 0u, H, total_q_dim, oq, aw_ranks[r].W_o); !st.ok()) return st;
-                } else {
-                    if (auto st = extract_col_slice_raw(raw_buf, H, total_q_dim, s0, cnt, oq, eff_o, slice_buf); !st.ok()) return st;
-                    if (auto st = repack_and_upload_vram(ranks_[r], slice_buf, 0u, H, cnt, eff_o, aw_ranks[r].W_o); !st.ok()) return st;
+            {
+                auto pres = pop_prefetched(*t_o);
+                if (!pres.ok()) return pres.status();
+                ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+                const uint32_t total_q_dim = spec_.n_head_q * spec_.head_dim;
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    const uint32_t s0  = ranks_[r].kv_assign.q_head_start * spec_.head_dim;
+                    const uint32_t cnt = ranks_[r].kv_assign.q_head_count * spec_.head_dim;
+                    kernels::QuantId eff_o = oq;
+                    if (ws == 1u) {
+                        if (auto st = repack_and_upload_vram(r, ranks_[r], guard.view(), 0u, H, total_q_dim, oq, aw_ranks[r].W_o); !st.ok()) return st;
+                    } else {
+                        if (auto st = extract_col_slice_raw(guard.view(), H, total_q_dim, s0, cnt, oq, eff_o, slice_buf); !st.ok()) return st;
+                        if (auto st = repack_and_upload_vram(r, ranks_[r], slice_buf, 0u, H, cnt, eff_o, aw_ranks[r].W_o); !st.ok()) return st;
+                    }
                 }
             }
             if (t_qn != nullptr) {
-                if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_qn, f32_buf, raw_buf); !st.ok()) return st;
+                if (auto st = read_prefetched_f32(*t_qn, f32_buf); !st.ok()) return st;
                 for (uint32_t r = 0u; r < ws; ++r) {
-                    if (auto st = upload_f32_vec(ranks_[r], f32_buf, aw_ranks[r].q_norm_w_f32); !st.ok()) return st;
+                    if (auto st = upload_f32_vec(r, ranks_[r], f32_buf, aw_ranks[r].q_norm_w_f32); !st.ok()) return st;
                 }
             }
             if (t_kn != nullptr) {
-                if (auto st = read_gguf_tensor_f32(gguf, shard_reader, *t_kn, f32_buf, raw_buf); !st.ok()) return st;
+                if (auto st = read_prefetched_f32(*t_kn, f32_buf); !st.ok()) return st;
                 for (uint32_t r = 0u; r < ws; ++r) {
-                    if (auto st = upload_f32_vec(ranks_[r], f32_buf, aw_ranks[r].k_norm_w_f32); !st.ok()) return st;
+                    if (auto st = upload_f32_vec(r, ranks_[r], f32_buf, aw_ranks[r].k_norm_w_f32); !st.ok()) return st;
                 }
             }
 
@@ -2743,9 +3088,49 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
-    // Release transient host staging buffers before preloading HIP code objects
-    raw_buf.clear();
-    raw_buf.shrink_to_fit();
+    // 8c. Load output_norm & output.weight monotonically at the tail of the GGUF (zero backward seek!)
+    {
+        if (auto st = read_prefetched_f32(*t_onorm, f32_buf); !st.ok()) return st;
+        for (uint32_t r = 0u; r < ws; ++r) {
+            if (auto st = upload_f32_vec(r, ranks_[r], f32_buf, ranks_[r].output_norm_w); !st.ok()) return st;
+        }
+        auto pres = pop_prefetched(*t_out);
+        if (!pres.ok()) return pres.status();
+        ScopedPrefetchedTensor guard(&prefetch_q, std::move(pres.value()));
+        for (uint32_t r = 0u; r < ws; ++r) {
+            kernels::WeightTensor w_lm{};
+            if (auto st = repack_and_upload_vram(
+                    r, ranks_[r], guard.view(),
+                    static_cast<uint32_t>(ranks_[r].vocab_shard.start),
+                    static_cast<uint32_t>(ranks_[r].vocab_shard.end),
+                    H, out_q, w_lm); !st.ok()) {
+                return st;
+            }
+            blocks::LmHeadConfig lhc{};
+            lhc.rank                = r;
+            lhc.hidden_size         = H;
+            lhc.vocab_local         = static_cast<uint32_t>(ranks_[r].vocab_shard.count());
+            lhc.vocab_offset        = static_cast<uint32_t>(ranks_[r].vocab_shard.start);
+            lhc.vocab_total         = V;
+            lhc.rms_eps             = spec_.rms_eps;
+            lhc.logit_scale         = spec_.logit_scale;
+            lhc.final_logit_softcap = spec_.final_logit_softcap;
+            lhc.topk_k              = 128u;
+            blocks::LmHeadWeights lhw{};
+            lhw.output_norm_w_f32 = ranks_[r].output_norm_w;
+            lhw.W_lm_head         = w_lm;
+            ranks_[r].lm_head     = blocks::LmHeadBlock(lhc, lhw);
+            if (auto st = ranks_[r].lm_head.validate(); !st.ok()) return st;
+        }
+    }
+
+    // Drain all async H2D uploads and release transient load buffers immediately
+    if (auto st = tp_world_.synchronize_all(); !st.ok()) return st;
+    uploader.sync_and_release();
+    const uint64_t prefetch_io_ms    = prefetch_q.total_io_ms();
+    const uint64_t prefetch_stall_ms = prefetch_q.total_stall_ms();
+    prefetch_q.stop();
+    prefetch_sess.reset();
     slice_buf.clear();
     slice_buf.shrink_to_fit();
     repack_buf.clear();
@@ -2756,28 +3141,6 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     f32_buf.shrink_to_fit();
 
     const auto t_after_weights = std::chrono::steady_clock::now();
-
-    // 9. Preload all required HIP kernel code objects onto every rank stream during load()
-    for (uint32_t r = 0u; r < ws; ++r) {
-        const auto& strm = tp_world_.stream(r);
-        if (auto st = kernels::preload_fused_ops_module(strm); !st.ok()) return st;
-        if (n_mamba_layers_ > 0u) {
-            if (auto st = kernels::preload_mamba2_module(strm); !st.ok()) return st;
-        }
-        if (n_moe_layers_ > 0u) {
-            if (auto st = kernels::preload_moe_kernels_module(strm); !st.ok()) return st;
-        }
-        if (n_attn_layers_ > 0u) {
-            if (auto st = kernels::preload_paged_attention_module(strm, cfg.kv_k_dtype); !st.ok()) return st;
-        }
-        if (auto st = kernels::preload_tp_sampler_module(strm); !st.ok()) return st;
-        if (auto st = kernels::preload_splitk_reduce_module(strm); !st.ok()) return st;
-        for (const auto q : used_quants) {
-            if (auto st = kernels::preload_quant_module(strm, q); !st.ok()) return st;
-        }
-    }
-    if (auto st = tp_world_.synchronize_all(); !st.ok()) return st;
-    const auto t_after_preload = std::chrono::steady_clock::now();
 
     uint64_t lm_head_repacked_total = 0ull;
     for (uint32_t r = 0u; r < ws; ++r) {
@@ -2818,13 +3181,15 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             " moe_host_experts=" + std::to_string(r0.moe_host_experts) +
             " dynamic_moe_cache=" + std::string(r0.dynamic_moe_cache_active ? "1" : "0") +
             " host_moe_pinned_mib=" + std::to_string(host_pin_mib) +
-            " load_ms=" + std::to_string(ms_between(t_load_start, t_after_preload)) +
+            " load_ms=" + std::to_string(ms_between(t_load_start, t_after_weights)) +
             " alloc_ms=" + std::to_string(ms_between(t_after_gguf, t_after_alloc)) +
-            " weights_ms=" + std::to_string(ms_between(t_after_alloc, t_after_weights)) +
+            " preload_ms=" + std::to_string(ms_between(t_after_alloc, t_after_preload)) +
+            " weights_ms=" + std::to_string(ms_between(t_after_preload, t_after_weights)) +
+            " prefetch_io_ms=" + std::to_string(prefetch_io_ms) +
+            " prefetch_stall_ms=" + std::to_string(prefetch_stall_ms) +
             " moe_read_ms=" + std::to_string(moe_read_ms) +
             " moe_repack_ms=" + std::to_string(moe_repack_ms) +
-            " moe_h2d_ms=" + std::to_string(moe_h2d_ms) +
-            " preload_ms=" + std::to_string(ms_between(t_after_weights, t_after_preload));
+            " moe_h2d_ms=" + std::to_string(moe_h2d_ms);
         (void)core::log_diag_info(
             "engine", "nemotron_h_moe",
             "Loaded nemotron_h_moe VramArena & hybrid MoE expert placement",

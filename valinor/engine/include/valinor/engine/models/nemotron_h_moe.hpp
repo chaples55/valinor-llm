@@ -133,6 +133,12 @@ struct PrefillSliceSnapshotPolicy {
 //   - Safe hybrid prefix caching & --cache-disk .valkv (Attention KV + VALREC01 states)
 //   - Full arbitrary N-GPU TP support (with BAR1 P2P fused peer-push on TP=2)
 // ---------------------------------------------------------------------------
+// Starts pure-CPU sequential GGUF header parse + background direct-I/O tensor prefetching
+// for nemotron_h_moe (zero HIP calls; safe to run concurrently with HIP driver enumeration).
+// Returns nullptr cleanly if the model is not nemotron_h_moe or cannot be opened.
+[[nodiscard]] std::shared_ptr<HostPrefetchSession> start_nemotron_host_prefetch(
+    const std::filesystem::path& model_path);
+
 class NemotronHMoeRunner final : public IModelRunner {
 public:
     NemotronHMoeRunner() = default;

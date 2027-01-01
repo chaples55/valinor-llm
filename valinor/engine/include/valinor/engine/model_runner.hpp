@@ -93,6 +93,12 @@ enum class DenseStreamDecodeMode : uint8_t {
     return std::nullopt;
 }
 
+// Optional pure-CPU host prefetch session started before HIP initialization and consumed by runner->load().
+struct HostPrefetchSession {
+    virtual ~HostPrefetchSession() = default;
+    virtual void wait_io_done() noexcept {}
+};
+
 struct EngineLoadConfig {
     std::filesystem::path model_path;
     runtime::WorldConfig  world               = runtime::WorldConfig::single_gpu(0);
@@ -128,6 +134,7 @@ struct EngineLoadConfig {
     uint64_t              moe_vram_expert_budget_bytes = std::numeric_limits<uint64_t>::max(); // UINT64_MAX => unlimited ALL-VRAM; 0 => 0 VRAM experts (100% host RAM); >0 => per-rank VRAM cap
     std::filesystem::path moe_ranking_path;                   // Optional sibling moe-cache-ranking*.bin for hot-expert VRAM prioritization
     kv::ElasticKvConfig   elastic_kv{};                       // Opt-in near/far KV precision tiering (default enabled = false, 0 overhead)
+    std::shared_ptr<HostPrefetchSession> host_prefetch;       // Optional pre-started pure-CPU tensor prefetcher
 };
 
 struct ImageEmbeddingSpan {
