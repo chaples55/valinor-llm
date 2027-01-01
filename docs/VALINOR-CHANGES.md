@@ -6,6 +6,21 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2027-01-01 — Valinor `v1.3.2` — Corrupt `.valkv` Disk Removal & `< 10 s` Cold Startup (`DirectShardReader`, Overlapped Prefetch, Parallel Repacking & Pre-HIP Draft Overlap)
+
+- **Corrupt `.valkv` Removal on Lazy SHA-256 Failure (`valinor/server/src/conversation_cache.cpp`, `valinor/tests/unit/test_cache_and_learning.cpp`):**
+  - Fixed `DiskKvCacheStore::lookup_and_load()` and `load_by_key()` so `.valkv` entries failing lazy SHA-256 verification (`ErrorCode::CorruptFormat`) are immediately deleted from disk (`deleted_from_disk=1`) in addition to being evicted from the in-memory index, preventing header-only startup scans from repeatedly re-indexing damaged files across restarts. Transient `IoError` failures keep healthy files intact (`deleted_from_disk=0`).
+  - Added fail-first Zone-1 regression coverage in `test_cache_and_learning.cpp` (verified failing on `v1.3.1` and passing on `v1.3.2`, including live Muse & Cascade-3 `.valkv` corruption tests).
+- **Overlapped `DirectShardReader`, `TensorPrefetchQueue`, Persistent Repack Pool & Pre-HIP Startup Overlap (`valinor/core/{include,src}/shard_reader.{hpp,cpp}`, `valinor/engine/src/models/nemotron_h_moe.cpp`, `valinor/engine/src/spec/dflash2_drafter.cpp`, `valinor/server/src/main.cpp`, `valinor/tests/unit/test_shard_reader.cpp`):**
+  - Added clean-room `AlignedReadBuffer` (4 KiB OS-aligned zero-memset reuse), `DirectShardReader` (Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` `QD=8 × 4 MiB` multi-queue DMA + `256 KiB` small-tensor read-ahead coalescing + automatic buffered fallback; POSIX persistent `O_RDONLY` fd + `pread()` + `POSIX_FADV_SEQUENTIAL`), and RAM-aware bounded `TensorPrefetchQueue` (`recommended_prefetch_inflight_bytes()`).
+  - Eliminated `std::vector::resize` zero-fill overhead and backward tail seeks in `NemotronHMoeRunner::load()` (strict monotonic GGUF read order `token_embd → blk.0..N-1 → output_norm + output.weight`), replaced per-layer thread churn with a persistent `LoadWorkerPool` parallelizing 32-row tile repacking across all dense & MoE matrices, and added double-buffered `PinnedAsyncUploader` (`2 × 64 MiB`) async H2D streaming with HIP kernel module preload overlapped behind background NVMe reads.
+  - Added pure-CPU zero-HIP `preload_dflash2_host()` and overlapped `Tokenizer`/`ChatTemplateEngine`, `GgufModelSummary`, `RealHwProbe`, `DraftHeaderPrep`, and `DFlash2HostPreload` concurrently with `query_hip_device_info()` in `valinor-server`.
+  - **Measured Verification (`v1.3.2` vs `v1.3.0` / `v1.3.1`):**
+    - **Win11 RX 9070 XT 16 GiB (`Cascade-3 Q3_M + DFlash2 Q4_0` + 146-file `.valkv` copy):** **`9.786 s` / `9.781 s`** cold start to `"listening"` (vs `93.08 s` `v1.3.0` / `16.38–17.75 s` `v1.3.1`, **`9.5×` faster**), `17.427 GB` read (`34.775 GB` on `v1.3.0`), `16.96 GiB` private memory (`-10.45 GiB`), `0 MB` pagefile delta, `0.000 MiB` WDDM Shared spill, `100%` exact token parity across `1,566`/`851`/`1,146` real dynamic expert swaps, quiet Tier-1 `--bench-quick` `3/3` PASS (`-1.48%` / `-1.55%` / `-0.25%`), `12/12` CTest/static/disasm PASS.
+    - **Linux CT 121 `2× RX 7900 XT` (`Cascade-3 IQ4_NL_M + DFlash2`):** `1×` `load_ms` **`12.77 s`** (`5.81×` vs `74.23 s` `v1.3.0`, `1.43×` vs `18.21 s` `v1.3.1`), `2× TP` `load_ms` **`16.77 s`** (`6.02×` vs `101.00 s` `v1.3.0`, `1.46×` vs `24.48 s` `v1.3.1`), Tier-1 `3/3` PASS (`-0.15%` / `-1.88%` / `-0.04%`), `34/34` GPU CTest, `22/22` ASan/UBSan/LSan, `22/22` TSan, `0 B` VGPR spill (`3,025` kernels), `0` ISA hazards (`27,150` TRANS insts).
+
+---
+
 ## 2027-01-01 — Valinor `v1.3.1` — Startup-Load Speedup & Pagefile-Flush Hotfix (`.valkv` Header-Only Scan, 1-Free-Slot Dynamic Expert Swap & Parallel Batched MoE Loader)
 
 - **Header-Only `.valkv` Startup Indexing (`valinor/engine/{include,src}/kv/kv_snapshot.{hpp,cpp}`, `valinor/server/src/conversation_cache.cpp`):**
