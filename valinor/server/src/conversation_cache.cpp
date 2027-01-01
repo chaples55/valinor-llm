@@ -910,12 +910,19 @@ std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
         auto snap_res = engine::kv::read_valkv_file(
             c.path, fp_or_null(fp_copy), &hdr);
         if (!snap_res.ok()) {
-            // File vanished or corrupted after startup scan: drop cleanly and try next candidate
+            // File vanished or corrupted after startup scan: drop from index, delete corrupt
+            // on-disk file so header-only startup scans do not re-index it, and try next candidate.
+            bool deleted_from_disk = false;
+            if (snap_res.error_code() == core::ErrorCode::CorruptFormat) {
+                std::error_code rm_ec;
+                deleted_from_disk = std::filesystem::remove(c.path, rm_ec);
+            }
             (void)core::log_diag_warn(
                 "server",
                 "disk-cache",
                 "Corrupt or unreadable .valkv cache entry evicted on load; degrading gracefully to recompute (server continues serving)",
-                "path=" + c.path.string() + " reason=" + snap_res.status().to_string(),
+                "path=" + c.path.string() + " deleted_from_disk=" + std::string(deleted_from_disk ? "1" : "0") +
+                    " reason=" + snap_res.status().to_string(),
                 "Corrupt entry was evicted automatically; check disk health or clear --cache-disk-dir if warnings persist.");
             std::lock_guard<std::mutex> lk(index_mu_);
             ++corrupt_skipped_total_;
@@ -971,11 +978,17 @@ core::Result<engine::kv::KvPrefixSnapshot> DiskKvCacheStore::load_by_key(
     auto res = engine::kv::read_valkv_file(
         target_path, fp_or_null(fp_copy), &hdr);
     if (!res.ok()) {
+        bool deleted_from_disk = false;
+        if (res.error_code() == core::ErrorCode::CorruptFormat) {
+            std::error_code rm_ec;
+            deleted_from_disk = std::filesystem::remove(target_path, rm_ec);
+        }
         (void)core::log_diag_warn(
             "server",
             "disk-cache",
             "Corrupt or unreadable pinned .valkv cache file evicted; degrading gracefully (server continues serving)",
-            "path=" + target_path.string() + " reason=" + res.status().to_string(),
+            "path=" + target_path.string() + " deleted_from_disk=" + std::string(deleted_from_disk ? "1" : "0") +
+                " reason=" + res.status().to_string(),
             "Corrupt entry was evicted automatically; server will rebuild it on next prompt promotion.");
         std::lock_guard<std::mutex> lk(index_mu_);
         ++corrupt_skipped_total_;

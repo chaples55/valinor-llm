@@ -848,6 +848,79 @@ TEST_CASE("v1.3.1 read_valkv_header_file: Header-Only Validation, Error Paths & 
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("v1.3.2 DiskKvCacheStore deletes corrupt .valkv from disk on lazy SHA-256 mismatch") {
+    const auto dir = make_clean_temp_dir("valkv_corrupt_delete_on_use");
+    const auto fp  = make_test_fp(1u, 0u);
+    RealFileSystem fs;
+    FakeClock clk;
+
+    const auto good_snap = make_test_snap(fp, make_token_vec(100, 32u), 1024u);
+    const auto bad1_snap = make_test_snap(fp, make_token_vec(200, 32u), 1024u);
+    const auto bad2_snap = make_test_snap(fp, make_token_vec(300, 32u), 1024u);
+
+    auto good_bin = serialize_valkv(good_snap, /*pinned=*/false, 1000).value();
+    auto bad1_bin = serialize_valkv(bad1_snap, /*pinned=*/false, 1001).value();
+    auto bad2_bin = serialize_valkv(bad2_snap, /*pinned=*/true, 1002).value();
+    // Corrupt payload bytes while keeping header CRC-32 valid (lazy SHA-256 triggers on use)
+    bad1_bin.back() ^= 0x5Au;
+    bad2_bin.back() ^= 0xA5u;
+
+    const auto good_path = dir / (good_snap.prefix_key_hex() + ".valkv");
+    const auto bad1_path = dir / (bad1_snap.prefix_key_hex() + ".valkv");
+    const auto bad2_path = dir / (bad2_snap.prefix_key_hex() + ".valkv");
+    REQUIRE(fs.write_all(good_path, good_bin).ok());
+    REQUIRE(fs.write_all(bad1_path, bad1_bin).ok());
+    REQUIRE(fs.write_all(bad2_path, bad2_bin).ok());
+
+    DiskKvCacheConfig dcfg{};
+    dcfg.enabled           = true;
+    dcfg.dir               = dir;
+    dcfg.budget_bytes      = 16ull * 1024ull * 1024ull;
+    dcfg.max_free_fraction = 1.0;
+
+    {
+        DiskKvCacheStore store(dcfg, &clk);
+        REQUIRE(store.initialize(fp).ok());
+        CHECK(store.entry_count() == 3u);
+
+        // 1. Corrupt file hit via lookup_and_load -> detected, evicted, AND deleted from disk!
+        CHECK_FALSE(store.lookup_and_load(make_token_vec(200, 40u), 0u).has_value());
+        CHECK(store.corrupt_skipped_total() == 1u);
+        CHECK_FALSE(store.has_key(bad1_snap.prefix_key_hex()));
+        CHECK_FALSE(std::filesystem::exists(bad1_path));
+
+        // 2. Corrupt pinned file hit via load_by_key -> detected, evicted, AND deleted from disk!
+        auto pinned_res = store.load_by_key(bad2_snap.prefix_key_hex());
+        CHECK_FALSE(pinned_res.ok());
+        CHECK(pinned_res.error_code() == ErrorCode::CorruptFormat);
+        CHECK(store.corrupt_skipped_total() == 2u);
+        CHECK_FALSE(store.has_key(bad2_snap.prefix_key_hex()));
+        CHECK_FALSE(std::filesystem::exists(bad2_path));
+
+        // 3. Transient I/O fault on a healthy file must NOT delete the healthy .valkv from disk!
+        {
+            ScopedFault rf(kFaultIoReadFail, Status::Error(ErrorCode::IoError, "transient io read error"));
+            CHECK_FALSE(store.load_by_key(good_snap.prefix_key_hex()).ok());
+        }
+        CHECK(std::filesystem::exists(good_path));
+    }
+
+    // 4. Restart: corrupt files stay gone; healthy file still indexes and restores cleanly!
+    {
+        DiskKvCacheStore store2(dcfg, &clk);
+        REQUIRE(store2.initialize(fp).ok());
+        CHECK(store2.entry_count() == 1u);
+        auto restored = store2.lookup_and_load(make_token_vec(100, 40u), 0u);
+        REQUIRE(restored.has_value());
+        CHECK(restored->from_disk);
+        CHECK(restored->usable_tokens == 32u);
+        CHECK(restored->snapshot.rank_payloads == good_snap.rank_payloads);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST_CASE("WP1B.4 SystemPromptLearner: Shared-Prefix Promotion, max_pinned, JSON Persistence & Pre-Warm") {
     const auto dir        = make_clean_temp_dir("prompt_learner");
     const auto store_path = dir / "learned-prefixes.json";
