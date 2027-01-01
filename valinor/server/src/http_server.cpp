@@ -673,6 +673,15 @@ void ValinorHttpServer::register_routes() {
         set_json_response(res, 200, monitor_store_->build_snapshot(snap, with_hist));
     });
 
+    srv.Get("/v1/monitor/metrics", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const auto snap = safe_metrics_snapshot(scheduler_);
+        set_json_response(res, 200, format_monitor_metrics_json(snap));
+    });
+
     srv.Get("/api/stream", [this](const httplib::Request& req, httplib::Response& res) {
         AuthResult auth{};
         if (!check_auth(api_keys_, req, res, auth)) {

@@ -801,10 +801,12 @@ void ServerScheduler::install_active_model_locked_or_worker(
                 drafter_->set_graphs_enabled(!rc.no_graphs);
             }
             engine::TreeConfig tcfg{};
-            tcfg.alpha     = rc.tree_alpha;
-            tcfg.min_p     = rc.tree_min_p;
-            tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
-            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            tcfg.score_scale = rc.tree_alpha;
+            tcfg.min_p       = rc.tree_min_p;
+            tcfg.max_nodes   = (rc.draft_n_max == 0u)
+                                   ? 0u
+                                   : std::clamp<uint32_t>(rc.draft_n_max + 1u, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.pad_to      = (tcfg.max_nodes > 0u && tcfg.max_nodes <= 8u) ? 8u : engine::DraftTree::kMaxNodes;
             populate_tree_eog_exclusions(tcfg);
             runner_->set_tree_config(tcfg);
             last_applied_tree_n_ = tcfg.max_nodes;
@@ -3161,14 +3163,43 @@ void ServerScheduler::step_decode_slots(
         }
         const bool has_forced_tok = !slot.forced_tokens_queue.empty();
 
-        const bool can_spec =
+        // S1.5: When this slot is the sole active chat and drafter ownership is missing
+        // or belongs to another chat (after concurrent overlap or for a chat started during
+        // overlap), rebuild/re-acquire drafter ownership immediately and resume drafting!
+        const bool sole_active_slot = (count_active_slots() == 1u);
+        const bool eligible_for_spec =
             !has_forced_tok &&
             (drafter_ != nullptr) &&
             !slot.use_cpu_fallback &&
             (effective_draft_n_max > 0u) &&
             (slot.generated_tokens + 1u < slot.effective_max_tokens) &&
-            (drafter_owner_seq_id_ == slot.seq_id) &&
             (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
+
+        if (sole_active_slot && eligible_for_spec && drafter_owner_seq_id_ != slot.seq_id) {
+            release_lazy_vision_for_drafter_if_needed();
+            if (is_gpu_runner) {
+                auto rst = runner_->resync_drafter_for_seq(slot.seq_id, slot.full_history);
+                if (rst.ok()) {
+                    drafter_owner_seq_id_ = slot.seq_id;
+                } else {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "scheduler",
+                        "Failed to resync drafter state after overlap; continuing with plain decode",
+                        "seq_id=" + std::to_string(slot.seq_id) + " error=" + rst.to_string(),
+                        "No action needed for this request; inspect GPU/drafter health if repeated.");
+                }
+            } else {
+                drafter_->reset_state();
+                (void)drafter_->observe_prompt(slot.full_history);
+                (void)runner_->resync_drafter_for_seq(slot.seq_id, slot.full_history);
+                drafter_owner_seq_id_ = slot.seq_id;
+            }
+        }
+
+        const bool can_spec =
+            eligible_for_spec &&
+            (drafter_owner_seq_id_ == slot.seq_id);
 
         if (can_spec) {
             // Defense-in-depth (STAGE-C-HIGH-1): guarantee no lingering lazy vision TTL lease
@@ -3187,8 +3218,10 @@ void ServerScheduler::step_decode_slots(
                 const auto hdr_tree = build_pre_ttft_header_tree(
                     slot.cur_tok, pre_ttft_header_candidates_, engine::DraftTree::kMaxNodes);
                 if (hdr_tree.n_nodes > 1u) {
+                    const int64_t t_h0 = now_steady_ns(clock_);
                     auto h_res = runner_->speculative_header_step(
                         slot.seq_id, hdr_tree, step_samp, slot.full_history);
+                    const int64_t t_h1 = now_steady_ns(clock_);
                     if (!h_res.ok()) {
                         fail_slot(slot, h_res.status());
                         return;
@@ -3196,15 +3229,27 @@ void ServerScheduler::step_decode_slots(
                     const auto& out = h_res.value();
                     slot.seq_len_current = out.seq_len_after;
                     bool keep_going = true;
+                    uint32_t emitted = 0u;
                     for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
                         const int32_t tok = out.accepted_tokens[ai];
                         slot.cur_tok = tok;
                         slot.full_history.push_back(tok);
+                        ++emitted;
                         keep_going = handle_slot_token(slot, tok, nullptr);
                         if (!keep_going) {
                             break;
                         }
                     }
+                    const int64_t t_h2 = now_steady_ns(clock_);
+                    record_decode_step_telemetry(
+                        slot,
+                        engine::DecodeStepKind::Drafted,
+                        hdr_tree.n_nodes,
+                        hdr_tree.n_nodes - 1u,
+                        emitted,
+                        0.0,
+                        static_cast<double>(t_h1 - t_h0) / 1e6,
+                        static_cast<double>(t_h2 - t_h1) / 1e6);
                     if (!keep_going) {
                         finish_slot_ok(slot);
                     }
@@ -3212,24 +3257,30 @@ void ServerScheduler::step_decode_slots(
                 }
             }
 
+            // S1.3: effective_draft_n_max is max draft guesses (0..15), so total tree rows
+            // including the root anchor is effective_draft_n_max + 1 (up to 16 rows = 1 anchor + 15 guesses).
             const uint32_t remaining_toks = slot.effective_max_tokens - slot.generated_tokens;
-            const uint32_t target_nodes = std::clamp<uint32_t>(
-                std::min(effective_draft_n_max, remaining_toks), 1u, engine::DraftTree::kMaxNodes);
+            const uint32_t desired_nodes  = std::clamp<uint32_t>(
+                effective_draft_n_max + 1u, 1u, engine::DraftTree::kMaxNodes);
+            const uint32_t target_nodes   = std::clamp<uint32_t>(
+                std::min(desired_nodes, remaining_toks), 1u, engine::DraftTree::kMaxNodes);
             if (target_nodes != last_applied_tree_n_) {
                 engine::TreeConfig tcfg{};
-                tcfg.alpha     = rc.tree_alpha;
-                tcfg.min_p     = rc.tree_min_p;
-                tcfg.max_nodes = target_nodes;
-                tcfg.pad_to    = (effective_draft_n_max <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+                tcfg.score_scale = rc.tree_alpha;
+                tcfg.min_p       = rc.tree_min_p;
+                tcfg.max_nodes   = target_nodes;
+                tcfg.pad_to      = (target_nodes <= 8u) ? 8u : engine::DraftTree::kMaxNodes;
                 populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = target_nodes;
             }
 
             if (is_gpu_runner) {
+                const int64_t t_s0 = now_steady_ns(clock_);
                 runner_->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
                 auto sp_res = runner_->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
                 runner_->set_grammar_matcher(nullptr);
+                const int64_t t_s1 = now_steady_ns(clock_);
                 if (!sp_res.ok()) {
                     fail_slot(slot, sp_res.status());
                     return;
@@ -3237,6 +3288,7 @@ void ServerScheduler::step_decode_slots(
                 const auto& out = sp_res.value();
                 slot.seq_len_current = out.seq_len_after;
                 bool keep_going = true;
+                uint32_t emitted = 0u;
                 for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
                     int32_t tok = out.accepted_tokens[ai];
                     if (ai + 1u == out.accepted_count) {
@@ -3244,6 +3296,7 @@ void ServerScheduler::step_decode_slots(
                     }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
+                    ++emitted;
                     keep_going = handle_slot_token(slot, tok, nullptr);
                     if (!keep_going) {
                         break;
@@ -3253,6 +3306,20 @@ void ServerScheduler::step_decode_slots(
                     slot.stopped_on_grammar = true;
                     keep_going              = false;
                 }
+                const int64_t t_s2 = now_steady_ns(clock_);
+                const double sched_host_ms = static_cast<double>(t_s2 - t_s1) / 1e6;
+                const double fallback_total_ms = static_cast<double>(t_s1 - t_s0) / 1e6;
+                const double eff_verify_ms =
+                    (out.draft_ms > 0.0 || out.verify_ms > 0.0 || out.host_ms > 0.0) ? out.verify_ms : fallback_total_ms;
+                record_decode_step_telemetry(
+                    slot,
+                    out.step_kind,
+                    out.rows_used > 0u ? out.rows_used : 1u,
+                    out.guesses_offered,
+                    emitted > 0u ? emitted : out.accepted_count,
+                    out.draft_ms,
+                    eff_verify_ms,
+                    out.host_ms + sched_host_ms);
                 if (!keep_going) {
                     finish_slot_ok(slot);
                 }
@@ -3261,14 +3328,18 @@ void ServerScheduler::step_decode_slots(
 
             // Generic / mock runner speculative path
             engine::TreeConfig tcfg{};
-            tcfg.alpha     = rc.tree_alpha;
-            tcfg.min_p     = rc.tree_min_p;
-            tcfg.max_nodes = target_nodes;
-            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            tcfg.score_scale = rc.tree_alpha;
+            tcfg.min_p       = rc.tree_min_p;
+            tcfg.max_nodes   = target_nodes;
+            tcfg.pad_to      = engine::DraftTree::kMaxNodes;
             populate_tree_eog_exclusions(tcfg);
             const engine::runtime::HipStream dummy_stream{};
             engine::DraftTree tree{};
+            const int64_t t_g0 = now_steady_ns(clock_);
             const bool proposed = drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok();
+            const int64_t t_g1 = now_steady_ns(clock_);
+            const engine::DraftProposalKind prop_kind =
+                proposed ? drafter_->last_proposal_kind() : engine::DraftProposalKind::None;
             if (proposed && tcfg.exclude_draft_token_count > 0u) {
                 tree.prune_excluded_tokens(
                     std::span<const int32_t>(tcfg.exclude_draft_tokens.data(), tcfg.exclude_draft_token_count));
@@ -3281,8 +3352,10 @@ void ServerScheduler::step_decode_slots(
                         tree_mask = slot.mask_buf;
                     }
                 }
+                const int64_t t_v0 = now_steady_ns(clock_);
                 auto vr = runner_->verify_tree_with_constraints(
                     slot.seq_id, tree, step_samp, false, tree_mask, slot.full_history);
+                const int64_t t_v1 = now_steady_ns(clock_);
                 if (!vr.ok()) {
                     fail_slot(slot, vr.status());
                     return;
@@ -3320,6 +3393,25 @@ void ServerScheduler::step_decode_slots(
                         std::span<const int32_t>(vout.accepted_tokens.data(), committed),
                         std::span<const int32_t>(vout.accepted_slots.data(), committed));
                 }
+                const int64_t t_g2 = now_steady_ns(clock_);
+                const double draft_ms  = static_cast<double>(t_g1 - t_g0) / 1e6;
+                const double verify_ms = static_cast<double>(t_v1 - t_v0) / 1e6;
+                const double total_ms  = static_cast<double>(t_g2 - t_g0) / 1e6;
+                const double host_ms   = std::max(0.0, total_ms - draft_ms - verify_ms);
+                drafter_->observe_step_timing(prop_kind, committed, total_ms);
+                const engine::DecodeStepKind step_kind =
+                    (prop_kind == engine::DraftProposalKind::Copy)
+                        ? engine::DecodeStepKind::Copied
+                        : engine::DecodeStepKind::Drafted;
+                record_decode_step_telemetry(
+                    slot,
+                    step_kind,
+                    tree.n_nodes,
+                    tree.n_nodes - 1u,
+                    committed > 0u ? committed : vout.accepted_count,
+                    draft_ms,
+                    verify_ms,
+                    host_ms);
                 if (!keep_going) {
                     finish_slot_ok(slot);
                 }
@@ -3356,7 +3448,9 @@ void ServerScheduler::step_decode_slots(
         dec.use_prefix_cache = slot.allow_prompt_cache;
         dec.grammar_bitmask  = step_mask;
         dec.history_tokens   = slot.full_history;
+        const int64_t t_p0 = now_steady_ns(clock_);
         auto dr = runner_->decode_step(dec);
+        const int64_t t_p1 = now_steady_ns(clock_);
         if (!dr.ok()) {
             fail_slot(slot, dr.status());
             return;
@@ -3416,6 +3510,16 @@ void ServerScheduler::step_decode_slots(
                 std::span<const int32_t>(&chosen_tok, 1u),
                 std::span<const int32_t>(&s0, 1u));
         }
+        const int64_t t_p2 = now_steady_ns(clock_);
+        record_decode_step_telemetry(
+            slot,
+            engine::DecodeStepKind::Plain,
+            1u,
+            0u,
+            1u,
+            0.0,
+            static_cast<double>(t_p1 - t_p0) / 1e6,
+            static_cast<double>(t_p2 - t_p1) / 1e6);
         if (!keep_going) {
             finish_slot_ok(slot);
         }
@@ -3505,14 +3609,20 @@ void ServerScheduler::step_decode_slots(
             if (!items.empty()) {
                 engine::BatchDecodeRequest breq{};
                 breq.items = items;
+                const int64_t t_b0 = now_steady_ns(clock_);
                 auto bres = runner_->decode_batch(breq);
+                const int64_t t_b1 = now_steady_ns(clock_);
                 if (!bres.ok()) {
                     for (uint32_t sidx : valid_indices) {
                         fail_slot(slots_[sidx], bres.status());
                     }
                 } else {
                     const auto& bout = bres.value();
+                    const double per_slot_verify_ms =
+                        (static_cast<double>(t_b1 - t_b0) / 1e6) /
+                        static_cast<double>(std::max<size_t>(1u, valid_indices.size()));
                     for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
+                        const int64_t t_bi0 = now_steady_ns(clock_);
                         auto& slot = slots_[valid_indices[bi]];
                         if (bi >= bout.next_tokens.size()) {
                             fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
@@ -3549,6 +3659,16 @@ void ServerScheduler::step_decode_slots(
                                 keep_going              = false;
                             }
                         }
+                        const int64_t t_bi1 = now_steady_ns(clock_);
+                        record_decode_step_telemetry(
+                            slot,
+                            engine::DecodeStepKind::Plain,
+                            1u,
+                            0u,
+                            1u,
+                            0.0,
+                            per_slot_verify_ms,
+                            static_cast<double>(t_bi1 - t_bi0) / 1e6);
                         if (!keep_going) {
                             finish_slot_ok(slot);
                         }
@@ -4004,10 +4124,12 @@ void ServerScheduler::execute_control(ControlOp& op) {
             }
             if (op.actions.tree_config_changed) {
                 engine::TreeConfig tcfg{};
-                tcfg.alpha     = rc.tree_alpha;
-                tcfg.min_p     = rc.tree_min_p;
-                tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
-                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                tcfg.score_scale = rc.tree_alpha;
+                tcfg.min_p       = rc.tree_min_p;
+                tcfg.max_nodes   = (rc.draft_n_max == 0u)
+                                       ? 0u
+                                       : std::clamp<uint32_t>(rc.draft_n_max + 1u, 1u, engine::DraftTree::kMaxNodes);
+                tcfg.pad_to      = (tcfg.max_nodes > 0u && tcfg.max_nodes <= 8u) ? 8u : engine::DraftTree::kMaxNodes;
                 populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = tcfg.max_nodes;
@@ -4055,6 +4177,7 @@ void ServerScheduler::execute_control(ControlOp& op) {
             spec_drafted_offset_        = tel.spec_drafted_tokens;
             spec_accepted_draft_offset_ = tel.spec_accepted_draft_tokens;
             batched_decode_offset_      = tel.batched_decode_steps_total;
+            step_telemetry_             = DecodeStepTelemetry{};
         } else {
             refresh_cached_telemetry();
         }
@@ -4459,6 +4582,22 @@ ModelStatusSnapshot ServerScheduler::model_status() const {
     return out;
 }
 
+void ServerScheduler::record_decode_step_telemetry(
+    SlotContext& slot,
+    engine::DecodeStepKind kind,
+    uint32_t rows,
+    uint32_t guesses_off,
+    uint32_t emitted_tokens,
+    double draft_ms,
+    double verify_ms,
+    double host_ms) noexcept {
+    slot.final_res.step_telemetry.record_step(
+        kind, rows, guesses_off, emitted_tokens, draft_ms, verify_ms, host_ms);
+    std::lock_guard<std::mutex> lk(state_mu_);
+    step_telemetry_.record_step(
+        kind, rows, guesses_off, emitted_tokens, draft_ms, verify_ms, host_ms);
+}
+
 ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     ServerMetricsSnapshot m{};
     if (runtime_config_ != nullptr) {
@@ -4536,6 +4675,7 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
             (tel.spec_accepted_draft_tokens >= spec_accepted_draft_offset_)
                 ? (tel.spec_accepted_draft_tokens - spec_accepted_draft_offset_)
                 : tel.spec_accepted_draft_tokens;
+        m.step_telemetry = step_telemetry_;
         m.batched_decode_steps_total = (tel.batched_decode_steps_total >= batched_decode_offset_)
                                            ? (tel.batched_decode_steps_total - batched_decode_offset_)
                                            : tel.batched_decode_steps_total;

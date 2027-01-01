@@ -125,22 +125,28 @@ void push_children_for_node(
         }
     }
 
-    std::array<float, kMaxSelectorTopK> probs{};
-    compute_softmax_probs(raw_scores.data(), k, probs);
-
-    float max_p = 0.0f;
+    std::array<float, kMaxSelectorTopK> scaled_scores{};
     for (uint32_t b = 0u; b < k; ++b) {
-        max_p = std::max(max_p, probs[b]);
+        scaled_scores[b] = std::isfinite(raw_scores[b])
+                               ? (cfg.score_scale * raw_scores[b])
+                               : raw_scores[b];
     }
-    const float p_thresh = cfg.min_p * max_p;
+
+    std::array<float, kMaxSelectorTopK> probs{};
+    compute_softmax_probs(scaled_scores.data(), k, probs);
 
     for (uint32_t b = 0u; b < k; ++b) {
         const float p = probs[b];
-        if (p <= 0.0f || p < p_thresh) {
+        if (p <= 0.0f) {
             continue;
         }
         const int32_t tok = slot.token_ids[b];
         if (tok < 0) {
+            continue;
+        }
+        const float cond_prob = std::clamp(p, 0.0f, 1.0f);
+        const float path_prob = parent_node.priority * cond_prob;
+        if (path_prob < cfg.min_p) {
             continue;
         }
         CandidateEdge e{};
@@ -148,8 +154,8 @@ void push_children_for_node(
         e.depth      = parent_node.depth + 1u;
         e.cand_idx   = b;
         e.token_id   = tok;
-        e.cond_prob  = std::clamp(p, 0.0f, 1.0f);
-        e.priority   = parent_node.priority * cfg.alpha * e.cond_prob;
+        e.cond_prob  = cond_prob;
+        e.priority   = path_prob;
         frontier.push_back(e);
     }
 }

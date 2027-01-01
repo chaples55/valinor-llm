@@ -340,6 +340,14 @@ core::Status parse_response_format_grammar(
     return core::Status::Ok();
 }
 
+nlohmann::json build_step_len_hist_json(const DecodeStepTelemetry& st) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (uint64_t cnt : st.step_len_hist) {
+        arr.push_back(cnt);
+    }
+    return arr;
+}
+
 nlohmann::json build_timings_json(const InferenceResult& res) {
     const uint32_t uncached_prompt =
         (res.prompt_tokens > res.prefix_cached_tokens)
@@ -353,6 +361,7 @@ nlohmann::json build_timings_json(const InferenceResult& res) {
         (res.predicted_ms > 0.0) ? (static_cast<double>(res.completion_tokens) * 1000.0 / res.predicted_ms) : 0.0;
     const double pred_per_tok_ms =
         (res.completion_tokens > 0u) ? (res.predicted_ms / static_cast<double>(res.completion_tokens)) : 0.0;
+    const auto& st = res.step_telemetry;
     return nlohmann::json{
         {"cache_n",                res.prefix_cached_tokens},
         {"prompt_n",               uncached_prompt},
@@ -362,6 +371,20 @@ nlohmann::json build_timings_json(const InferenceResult& res) {
         {"predicted_ms",           res.predicted_ms},
         {"predicted_per_token_ms", pred_per_tok_ms},
         {"predicted_per_second",   pred_per_sec},
+        {"decode_steps",           st.steps_total},
+        {"step_kind_counts", {
+            {"plain",   st.steps_plain},
+            {"drafted", st.steps_drafted},
+            {"copied",  st.steps_copied},
+        }},
+        {"last_step_kind",         std::string(engine::decode_step_kind_name(st.last_step_kind))},
+        {"rows_used",              st.rows_used},
+        {"guesses_offered",        st.guesses_offered},
+        {"guesses_accepted",       st.guesses_accepted},
+        {"step_len_hist",          build_step_len_hist_json(st)},
+        {"draft_ms",               st.draft_ms},
+        {"verify_ms",              st.verify_ms},
+        {"host_ms",                st.host_ms},
     };
 }
 
@@ -2352,6 +2375,20 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"elastic_kv_bytes_saved",          m.elastic_kv_bytes_saved},
         {"elastic_kv_active_far_blocks",    m.elastic_kv_active_far_blocks},
         {"elastic_kv_pressure_events",      m.elastic_kv_pressure_events},
+        {"decode_steps_total",              m.step_telemetry.steps_total},
+        {"step_kind_counts", {
+            {"plain",   m.step_telemetry.steps_plain},
+            {"drafted", m.step_telemetry.steps_drafted},
+            {"copied",  m.step_telemetry.steps_copied},
+        }},
+        {"last_step_kind",                  std::string(engine::decode_step_kind_name(m.step_telemetry.last_step_kind))},
+        {"rows_used",                       m.step_telemetry.rows_used},
+        {"guesses_offered",                 m.step_telemetry.guesses_offered},
+        {"guesses_accepted",                m.step_telemetry.guesses_accepted},
+        {"step_len_hist",                   build_step_len_hist_json(m.step_telemetry)},
+        {"draft_ms",                        m.step_telemetry.draft_ms},
+        {"verify_ms",                       m.step_telemetry.verify_ms},
+        {"host_ms",                         m.step_telemetry.host_ms},
         {"slots",                           std::move(slots_arr)},
     };
     if (m.roofline_profile.has_value()) {
@@ -2359,6 +2396,44 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
             engine::bench::format_roofline_json(*m.roofline_profile));
     }
     return out;
+}
+
+nlohmann::json format_monitor_metrics_json(const ServerMetricsSnapshot& m) {
+    const auto& st = m.step_telemetry;
+    const double mean_rows =
+        (st.steps_total > 0u)
+            ? (static_cast<double>(st.rows_used) / static_cast<double>(st.steps_total))
+            : 0.0;
+    const double accept_rate =
+        (st.guesses_offered > 0u)
+            ? (static_cast<double>(st.guesses_accepted) / static_cast<double>(st.guesses_offered))
+            : 0.0;
+    return nlohmann::json{
+        {"engine",                   "valinor-native"},
+        {"model",                    m.model_id},
+        {"model_loaded",             m.model_loaded},
+        {"active_slots",             m.active_slots},
+        {"active_draft_n_max",       m.active_draft_n_max},
+        {"requests_total",           m.requests_total},
+        {"prompt_tokens_total",      m.prompt_tokens_total},
+        {"generated_tokens_total",   m.generated_tokens_total},
+        {"decode_steps",             st.steps_total},
+        {"step_kind_counts", {
+            {"plain",   st.steps_plain},
+            {"drafted", st.steps_drafted},
+            {"copied",  st.steps_copied},
+        }},
+        {"last_step_kind",           std::string(engine::decode_step_kind_name(st.last_step_kind))},
+        {"rows_used",                st.rows_used},
+        {"mean_rows_per_step",       mean_rows},
+        {"guesses_offered",          st.guesses_offered},
+        {"guesses_accepted",         st.guesses_accepted},
+        {"guess_acceptance_rate",    accept_rate},
+        {"step_len_hist",            build_step_len_hist_json(st)},
+        {"draft_ms",                 st.draft_ms},
+        {"verify_ms",                st.verify_ms},
+        {"host_ms",                  st.host_ms},
+    };
 }
 
 nlohmann::json format_error_json(std::string_view error_type, std::string_view message) {

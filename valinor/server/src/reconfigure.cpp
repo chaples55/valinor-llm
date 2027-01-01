@@ -122,6 +122,7 @@ nlohmann::json RuntimeConfigStore::to_json() const {
             {"seed",              s.default_seed},
         }},
         {"draft_n_max",               s.draft_n_max},
+        {"draft_score_scale",         s.tree_alpha},
         {"tree_alpha",                s.tree_alpha},
         {"tree_min_p",                s.tree_min_p},
         {"decode_deadline_ms",        s.decode_deadline_ms},
@@ -345,13 +346,16 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             next.draft_n_max        = static_cast<uint32_t>(v);
         }
     }
-    if (body.contains("tree_alpha")) {
-        if (!body["tree_alpha"].is_number()) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "tree_alpha must be numeric");
+    const char* scale_key = body.contains("draft_score_scale")
+                                ? "draft_score_scale"
+                                : (body.contains("tree_alpha") ? "tree_alpha" : nullptr);
+    if (scale_key != nullptr) {
+        if (!body[scale_key].is_number()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, std::string(scale_key) + " must be numeric");
         }
-        const float v = body["tree_alpha"].get<float>();
-        if (!(v > 0.0f && v <= 1.0f)) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "tree_alpha must be in (0, 1]");
+        const float v = body[scale_key].get<float>();
+        if (!std::isfinite(v) || !(v > 0.0f && v <= 1.0f)) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, std::string(scale_key) + " must be in (0, 1]");
         }
         if (v != next.tree_alpha) {
             act.tree_config_changed = true;

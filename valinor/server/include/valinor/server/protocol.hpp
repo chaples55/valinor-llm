@@ -85,6 +85,54 @@ struct TokenLogprobEntry {
     std::vector<std::pair<std::string, float>> top_alternatives;
 };
 
+struct DecodeStepTelemetry {
+    static constexpr size_t kHistBuckets = 16u; // index i = step emitted (i + 1) tokens (1..16)
+
+    uint64_t                           steps_total      = 0u;
+    uint64_t                           steps_plain      = 0u;
+    uint64_t                           steps_drafted    = 0u;
+    uint64_t                           steps_copied     = 0u;
+    engine::DecodeStepKind             last_step_kind   = engine::DecodeStepKind::None;
+    uint64_t                           rows_used        = 0u;
+    uint64_t                           guesses_offered  = 0u;
+    uint64_t                           guesses_accepted = 0u;
+    std::array<uint64_t, kHistBuckets> step_len_hist{};
+    double                             draft_ms         = 0.0;
+    double                             verify_ms        = 0.0;
+    double                             host_ms          = 0.0;
+
+    void record_step(
+        engine::DecodeStepKind kind,
+        uint32_t rows,
+        uint32_t guesses_off,
+        uint32_t emitted_tokens,
+        double step_draft_ms,
+        double step_verify_ms,
+        double step_host_ms) noexcept {
+        ++steps_total;
+        switch (kind) {
+            case engine::DecodeStepKind::Plain:   ++steps_plain;   break;
+            case engine::DecodeStepKind::Drafted: ++steps_drafted; break;
+            case engine::DecodeStepKind::Copied:  ++steps_copied;  break;
+            case engine::DecodeStepKind::None:    break;
+        }
+        last_step_kind = kind;
+        rows_used += static_cast<uint64_t>(rows);
+        guesses_offered += static_cast<uint64_t>(guesses_off);
+        if (guesses_off > 0u && emitted_tokens > 1u) {
+            const uint32_t acc_guesses = std::min<uint32_t>(emitted_tokens - 1u, guesses_off);
+            guesses_accepted += static_cast<uint64_t>(acc_guesses);
+        }
+        if (emitted_tokens > 0u) {
+            const size_t bucket = std::min<size_t>(static_cast<size_t>(emitted_tokens - 1u), kHistBuckets - 1u);
+            ++step_len_hist[bucket];
+        }
+        if (step_draft_ms > 0.0)  draft_ms  += step_draft_ms;
+        if (step_verify_ms > 0.0) verify_ms += step_verify_ms;
+        if (step_host_ms > 0.0)   host_ms   += step_host_ms;
+    }
+};
+
 struct InferenceResult {
     std::string                    request_id;
     std::string                    model;
@@ -100,6 +148,7 @@ struct InferenceResult {
     double                         prompt_ms            = 0.0;
     double                         predicted_ms         = 0.0;
     std::vector<TokenLogprobEntry> logprobs;
+    DecodeStepTelemetry            step_telemetry{};
 };
 
 enum class SlotPhase : uint8_t {
@@ -204,6 +253,7 @@ struct ServerMetricsSnapshot {
     uint64_t                  spec_steps_total                 = 0u;
     uint64_t                  spec_drafted_tokens_total        = 0u;
     uint64_t                  spec_accepted_draft_tokens_total = 0u;
+    DecodeStepTelemetry       step_telemetry{};
     uint32_t                  kv_blocks_used             = 0u;
     uint32_t                  kv_blocks_total            = 0u;
     uint64_t                  vram_used_bytes            = 0u;
@@ -402,6 +452,7 @@ struct ElasticKvBudgetPlan {
 
 [[nodiscard]] std::string format_prometheus_metrics(const ServerMetricsSnapshot& m);
 [[nodiscard]] nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m);
+[[nodiscard]] nlohmann::json format_monitor_metrics_json(const ServerMetricsSnapshot& m);
 // Name of the API key a request used, or null when no key was required.
 [[nodiscard]] nlohmann::json api_key_name_json(const std::string& name);
 [[nodiscard]] nlohmann::json format_error_json(std::string_view error_type, std::string_view message);

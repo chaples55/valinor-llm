@@ -3,6 +3,8 @@
 #include "valinor/core/result.hpp"
 #include "valinor/engine/hooks.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -20,7 +22,7 @@ namespace valinor::engine::spec {
 struct SuffixDrafterConfig {
     uint32_t min_match_len     = 3u;     // Minimum suffix match length to emit drafts (1..16)
     uint32_t max_match_len     = 32u;    // Maximum backward match length compared per candidate
-    uint32_t max_draft_len     = 14u;    // Max continuation tokens drafted (<= 15)
+    uint32_t max_draft_len     = 15u;    // Max continuation tokens drafted (<= 15)
     uint32_t max_window_tokens = 65536u; // Bounded token history window
     uint32_t max_chain_steps   = 32u;    // Bounded hash-chain walk per lookup -> O(1) amortized
     uint32_t hash_table_bits   = 16u;    // 2^16 = 65536 buckets (pre-allocated once)
@@ -52,6 +54,9 @@ public:
 
     // IDrafter contract (0 VRAM, never evicts)
     [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override { return {}; }
+    [[nodiscard]] DraftProposalKind last_proposal_kind() const noexcept override {
+        return (stats_.last_draft_len > 0u) ? DraftProposalKind::Copy : DraftProposalKind::None;
+    }
 
     [[nodiscard]] core::Status propose_tree(
         const runtime::HipStream& stream,
@@ -107,27 +112,50 @@ private:
 
 // ---------------------------------------------------------------------------
 // CompositeDrafter — Composes Always-On SuffixDrafter + Neural IDrafter (DFlash2)
-//   Uses zero-latency suffix match whenever match_len >= min_override_match_len,
-//   otherwise delegates transparently to the neural drafter.
+//   Adaptive expected-gain gating (default):
+//     - Buckets suffix matches by match length into 5 classes
+//     - Tracks running acceptance share rate[class] updated after EVERY step
+//       (including shadow evaluation when neural draft ran)
+//     - Picks copy length n <= 15 while token survival probability stays worthwhile
+//     - Overrides neural draft ONLY when gain(copy) > gain(draft)
+//   When adaptive == false, falls back to fixed match/draft length thresholds.
 // ---------------------------------------------------------------------------
 struct CompositeDrafterConfig {
-    uint32_t min_override_match_len = 4u; // Suffix match length threshold to bypass neural step
-    uint32_t min_override_draft_len = 2u; // Minimum drafted continuation tokens required to override
+    uint32_t min_override_match_len        = 4u;    // Fixed-threshold mode: min match length
+    uint32_t min_override_draft_len        = 2u;    // Fixed-threshold mode: min continuation tokens
+    bool     adaptive                      = true;  // Expected-gain adaptive copy gating (default ON)
+    uint32_t adaptive_min_match_len        = 3u;    // Minimum suffix match length considered by adaptive copy
+    float    min_copy_token_prob           = 0.15f; // Include copy token k <= 15 while rate^(k-1) >= threshold
+    float    rate_decay                    = 0.85f; // Per-step exponential decay for per-class hit rate
+    float    default_plain_step_ratio      = 0.85f; // Initial t_plain / t_draft ratio before live timings
+    float    initial_draft_tokens_per_step = 4.5f;  // Initial neural tok/step baseline
 };
 
 struct CompositeDrafterStats {
-    uint64_t suffix_proposals = 0u;
-    uint64_t neural_proposals = 0u;
+    static constexpr size_t kNumMatchClasses = 5u;
+
+    uint64_t                            suffix_proposals = 0u;
+    uint64_t                            neural_proposals = 0u;
+    uint64_t                            shadow_updates   = 0u;
+    std::array<double, kNumMatchClasses> class_rates{};
+    double                              recent_draft_tokens_per_step = 0.0;
+    double                              t_plain_step_ms              = 0.0;
+    double                              t_draft_step_ms              = 0.0;
 };
 
 class CompositeDrafter final : public IDrafter {
 public:
+    static constexpr size_t kNumMatchClasses = CompositeDrafterStats::kNumMatchClasses;
+
     CompositeDrafter(
         SuffixDrafter* suffix,
         IDrafter* neural,
         const CompositeDrafterConfig& cfg = {}) noexcept;
 
+    [[nodiscard]] static uint32_t match_length_bucket(uint32_t match_len) noexcept;
+
     void reset_state() noexcept override;
+    void reset_adaptive_stats() noexcept;
     [[nodiscard]] core::Status observe_prompt(std::span<const int32_t> prompt_tokens) override;
     [[nodiscard]] core::Status ingest_taps(
         const runtime::HipStream& stream,
@@ -137,6 +165,13 @@ public:
         const int32_t* accepted_slots_opt = nullptr) override;
 
     [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override;
+    [[nodiscard]] DraftProposalKind last_proposal_kind() const noexcept override {
+        return last_proposal_kind_;
+    }
+    void observe_step_timing(
+        DraftProposalKind kind,
+        uint32_t accepted_tokens,
+        double step_ms) noexcept override;
     [[nodiscard]] uint32_t tap_tail_window() const noexcept override;
 
     [[nodiscard]] core::Status propose_tree(
@@ -168,17 +203,46 @@ public:
 
     void set_suffix_enabled(bool enabled) noexcept { suffix_enabled_ = enabled; }
     [[nodiscard]] bool suffix_enabled() const noexcept { return suffix_enabled_; }
+    void set_adaptive(bool adaptive) noexcept { cfg_.adaptive = adaptive; }
+    [[nodiscard]] bool adaptive() const noexcept { return cfg_.adaptive; }
     [[nodiscard]] SuffixDrafter* suffix_drafter() const noexcept { return suffix_; }
     [[nodiscard]] IDrafter*      neural_drafter() const noexcept { return neural_; }
 
-    [[nodiscard]] CompositeDrafterStats stats() const noexcept { return stats_; }
+    [[nodiscard]] CompositeDrafterStats stats() const noexcept;
 
 private:
-    SuffixDrafter*         suffix_         = nullptr;
-    IDrafter*              neural_         = nullptr;
-    CompositeDrafterConfig cfg_{};
-    CompositeDrafterStats  stats_{};
-    bool                   suffix_enabled_ = true;
+    struct BucketRate {
+        double hits   = 0.0;
+        double trials = 0.0;
+
+        [[nodiscard]] double rate() const noexcept {
+            return (trials > 1e-9) ? std::clamp(hits / trials, 0.0, 0.995) : 0.0;
+        }
+    };
+
+    struct PendingShadow {
+        bool                                         valid    = false;
+        uint32_t                                     cls      = 0u;
+        uint32_t                                     len      = 0u;
+        std::array<int32_t, DraftTree::kMaxNodes>    tokens{};
+    };
+
+    [[nodiscard]] uint32_t select_copy_length(double p, uint32_t max_avail) const noexcept;
+    [[nodiscard]] static double expected_copy_tokens(double p, uint32_t n_copy) noexcept;
+
+    SuffixDrafter*                        suffix_             = nullptr;
+    IDrafter*                             neural_             = nullptr;
+    CompositeDrafterConfig                cfg_{};
+    CompositeDrafterStats                 stats_{};
+    bool                                  suffix_enabled_     = true;
+    DraftProposalKind                     last_proposal_kind_ = DraftProposalKind::None;
+    std::array<BucketRate, kNumMatchClasses> bucket_rates_{};
+    double                                recent_draft_tps_   = 4.5;
+    double                                t_plain_step_ms_    = 8.5;
+    double                                t_draft_step_ms_    = 10.0;
+    bool                                  has_plain_timing_   = false;
+    bool                                  has_draft_timing_   = false;
+    PendingShadow                         pending_shadow_{};
 };
 
 } // namespace valinor::engine::spec

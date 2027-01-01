@@ -121,8 +121,8 @@ std::string_view projection_kind_name(ProjectionKind kind) noexcept {
 }
 
 core::Status TreeConfig::validate() const {
-    if (!std::isfinite(alpha) || alpha <= 0.0f) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "TreeConfig::alpha must be finite and > 0");
+    if (!std::isfinite(score_scale) || score_scale <= 0.0f) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "TreeConfig::score_scale must be finite and > 0");
     }
     if (!std::isfinite(min_p) || min_p < 0.0f || min_p > 1.0f) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "TreeConfig::min_p must be in [0, 1]");

@@ -474,6 +474,15 @@ private:
     uint32_t count_active_slots() const noexcept;
     void push_event(const std::shared_ptr<JobHandle::Channel>& ch, StreamEvent ev, bool close_after);
     void update_slot_snapshot(const SlotContext& slot);
+    void record_decode_step_telemetry(
+        SlotContext& slot,
+        engine::DecodeStepKind kind,
+        uint32_t rows,
+        uint32_t guesses_off,
+        uint32_t emitted_tokens,
+        double draft_ms,
+        double verify_ms,
+        double host_ms) noexcept;
     void refresh_cached_telemetry();
     void release_lazy_vision_for_drafter_if_needed() noexcept;
     [[nodiscard]] core::Status bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters);
@@ -583,6 +592,7 @@ private:
     uint64_t                                  spec_drafted_offset_        = 0u;
     uint64_t                                  spec_accepted_draft_offset_ = 0u;
     uint64_t                                  batched_decode_offset_      = 0u;
+    DecodeStepTelemetry                       step_telemetry_{};
     std::atomic<uint64_t>                     next_req_seq_{1u};
 };
 

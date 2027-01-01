@@ -239,7 +239,10 @@ struct ServerCliOptions {
     bool                  enable_dev_reconfigure = false;
     std::optional<bool>   suffix_draft_override;
     std::optional<uint32_t> suffix_depth_override;
+    std::optional<bool>   suffix_adaptive_override;
     std::optional<uint32_t> spec_draft_n_max;
+    std::optional<float>  draft_score_scale_override;
+    std::optional<float>  tree_min_p_override;
     std::filesystem::path   spec_draft_vocab_path;
     std::string           reasoning             = "auto";
     std::string           reasoning_preserve    = "auto";
@@ -353,8 +356,11 @@ void print_usage() {
         << "  --enable-dev-reconfigure   Enable GET/POST /dev/reconfigure control endpoint\n"
         << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter (default: on)\n"
         << "  --no-suffix-draft          Disable zero-VRAM suffix/n-gram drafter\n"
-        << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 8)\n"
-        << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (0..15, 0=paused, default: 15)\n"
+        << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 15)\n"
+        << "  --suffix-adaptive <on|off> Adaptive expected-gain copy gating when neural draft is loaded (default: on)\n"
+        << "  --spec-draft-n-max <N>     Max speculative draft guesses (0..15, 0=paused, default: 15)\n"
+        << "  --draft-score-scale <f>    Draft tree logit softening scale (default: 0.7; alias: --tree-alpha)\n"
+        << "  --draft-min-path-prob <f>  Draft tree whole-path min probability (default: 0.02; alias: --tree-min-p)\n"
         << "  --reasoning <mode>         Default thinking mode: auto | on | off (default: auto)\n"
         << "  --reasoning-preserve <m>   Preserve prior thinking blocks: auto | on | off (default: auto)\n"
         << "  --no-reasoning-preserve    Strip prior assistant thinking blocks in multi-turn history\n"
@@ -723,6 +729,35 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             if (!parse_u32(arg, *v, d)) return false;
             opts.suffix_depth_override = d;
             opts.suffix_draft_override = (d > 0u);
+        } else if (arg == "--suffix-adaptive") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v == "on" || *v == "1" || *v == "true") {
+                opts.suffix_adaptive_override = true;
+            } else if (*v == "off" || *v == "0" || *v == "false") {
+                opts.suffix_adaptive_override = false;
+            } else {
+                err = "invalid --suffix-adaptive '" + std::string(*v) + "' (expected on|off)";
+                return false;
+            }
+        } else if (arg == "--draft-score-scale" || arg == "--tree-alpha") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double val = 0.0;
+            if (!parse_f64(arg, *v, val) || !std::isfinite(val) || val <= 0.0 || val > 1.0) {
+                err = "invalid " + std::string(arg) + " '" + std::string(*v) + "' (expected (0, 1])";
+                return false;
+            }
+            opts.draft_score_scale_override = static_cast<float>(val);
+        } else if (arg == "--draft-min-path-prob" || arg == "--tree-min-p") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double val = 0.0;
+            if (!parse_f64(arg, *v, val) || !std::isfinite(val) || val < 0.0 || val > 1.0) {
+                err = "invalid " + std::string(arg) + " '" + std::string(*v) + "' (expected [0, 1])";
+                return false;
+            }
+            opts.tree_min_p_override = static_cast<float>(val);
         } else if (arg == "--spec-draft-n-max") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1540,12 +1575,14 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                                        ? default_gfx12_tiled
                                        : (*base_opts.gfx12_tiled_act_mode == core::Gfx12TiledActMode::On);
     }
-    float                    resolved_tree_alpha         = 0.7f;
-    float                    resolved_tree_min_p         = 0.02f;
+    float                    resolved_tree_alpha         = base_opts.draft_score_scale_override.value_or(0.7f);
+    float                    resolved_tree_min_p         = base_opts.tree_min_p_override.value_or(0.02f);
     uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max.value_or(15u);
     uint32_t                 resolved_tp                 = spec.tp.value_or(base_opts.tp_world_size.value_or(0u));
     bool                     resolved_suffix_draft       = base_opts.suffix_draft_override.value_or(true);
-    uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(8u);
+    uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(15u);
+    bool                     resolved_suffix_adaptive    = base_opts.suffix_adaptive_override.value_or(
+        env.is_set("VALINOR_SUFFIX_ADAPTIVE") ? env.get_bool("VALINOR_SUFFIX_ADAPTIVE", true) : true);
     bool                     resolved_kv_host_sparse     = spec.kv_host_sparse.value_or(
         base_opts.kv_host_sparse.value_or(
             env.is_set("VALINOR_KV_HOST_SPARSE") ? env.get_bool("VALINOR_KV_HOST_SPARSE", false) : false));
@@ -1703,8 +1740,12 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 if (resolved_tp == 0u && !plan.is_same_gpu_tp && plan.world_size >= 2) {
                     resolved_tp = static_cast<uint32_t>(plan.world_size);
                 }
-                resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
-                resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
+                if (!base_opts.draft_score_scale_override.has_value()) {
+                    resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
+                }
+                if (!base_opts.tree_min_p_override.has_value()) {
+                    resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
+                }
                 if (!base_opts.spec_draft_n_max.has_value() && plan.draft_n_max > 0) {
                     resolved_draft_n_max = static_cast<uint32_t>(plan.draft_n_max);
                 }
@@ -2459,8 +2500,28 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             aux_owners = std::make_shared<DrafterAuxOwners>();
             aux_owners->dflash = std::move(dflash_owner);
             aux_owners->suffix = std::move(suffix_owner);
+            engine::spec::CompositeDrafterConfig ccfg{};
+            ccfg.adaptive = resolved_suffix_adaptive;
+            auto parse_env_float_range = [&](const char* var_name, float lo, float hi, float& dst) {
+                if (auto vs = env.get(var_name); vs.has_value() && !vs->empty()) {
+                    char* end_ptr = nullptr;
+                    const float f = std::strtof(vs->c_str(), &end_ptr);
+                    if (end_ptr != nullptr && *end_ptr == '\0' && std::isfinite(f) && f >= lo && f <= hi) {
+                        dst = f;
+                    } else {
+                        (void)core::log_diag_warn(
+                            "server",
+                            "spec-draft",
+                            "Ignored invalid adaptive suffix environment value",
+                            std::string("env=") + var_name + " value=\"" + *vs + "\"",
+                            "Set a valid finite float within the supported range or unset the env var.");
+                    }
+                }
+            };
+            parse_env_float_range("VALINOR_SUFFIX_MIN_TOKEN_PROB", 0.01f, 0.99f, ccfg.min_copy_token_prob);
+            parse_env_float_range("VALINOR_SUFFIX_DECAY", 0.10f, 0.99f, ccfg.rate_decay);
             active_drafter = std::make_unique<engine::spec::CompositeDrafter>(
-                aux_owners->suffix.get(), aux_owners->dflash.get());
+                aux_owners->suffix.get(), aux_owners->dflash.get(), ccfg);
         } else if (dflash_owner) {
             active_drafter = std::move(dflash_owner);
         } else if (suffix_owner) {

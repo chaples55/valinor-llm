@@ -295,6 +295,10 @@ public:
         uint32_t seq_id,
         bool force_sync = false) override;
 
+    [[nodiscard]] core::Status resync_drafter_for_seq(
+        uint32_t seq_id,
+        std::span<const int32_t> history_tokens) override;
+
     [[nodiscard]] core::Result<StepOutput> speculative_step(
         uint32_t seq_id,
         int32_t anchor_token,

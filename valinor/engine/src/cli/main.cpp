@@ -129,7 +129,8 @@ struct CliOptions {
     std::filesystem::path spec_draft_vocab_path;
     float                 tree_alpha            = 0.7f;
     float                 tree_min_p            = 0.02f;
-    uint32_t              suffix_depth          = 8u;
+    uint32_t              suffix_depth          = 15u;
+    bool                  suffix_adaptive       = true;
     uint32_t              gemm_split_k          = 0u;
     std::string           json_schema_arg;
     std::optional<uint32_t> spec_prefill_evict;
@@ -190,10 +191,11 @@ void print_usage() {
         << "  -m, --model <path>         Path to GGUF model file\n"
         << "  -md, --draft-model <path>  Optional DFlash2 drafter GGUF\n"
         << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter\n"
-        << "  --spec-draft-n-max <N>     Max draft tree nodes (1..15, default: 15)\n"
+        << "  --spec-draft-n-max <N>     Max draft guesses (0..15, default: 15)\n"
         << "  --spec-draft-vocab <path>  Optional binary draft-to-target vocab ID table (.bin)\n"
-        << "  --tree-alpha <f>           Speculative DFS tree depth discount alpha (default: 0.7)\n"
-        << "  --tree-min-p <f>           Speculative DFS tree min-p pruning threshold (default: 0.02)\n"
+        << "  --draft-score-scale <f>    Draft tree logit softening scale (default: 0.7; alias: --tree-alpha)\n"
+        << "  --draft-min-path-prob <f>  Draft tree whole-path min probability (default: 0.02; alias: --tree-min-p)\n"
+        << "  --suffix-adaptive <on|off> Adaptive expected-gain copy gating (default: on)\n"
         << "  --spec-prefill-evict <N>   Evict drafter DynamicPool lease during prefills >= N tokens\n"
         << "  --spec-skip-prefill-taps   Skip hidden-state taps on non-tail prefill chunks\n"
         << "  --no-spec-skip-prefill-taps Disable skipping non-tail prefill taps\n"
@@ -614,18 +616,29 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.spec_draft_vocab_path = std::filesystem::path(*v);
-        } else if (arg == "--tree-alpha") {
+        } else if (arg == "--draft-score-scale" || arg == "--tree-alpha") {
             auto v = require_next(i, arg);
             if (!v) return false;
             float val = 0.0f;
             if (!try_parse_f32(*v, arg, val)) return false;
             opts.tree_alpha = val;
-        } else if (arg == "--tree-min-p") {
+        } else if (arg == "--draft-min-path-prob" || arg == "--tree-min-p") {
             auto v = require_next(i, arg);
             if (!v) return false;
             float val = 0.0f;
             if (!try_parse_f32(*v, arg, val)) return false;
             opts.tree_min_p = val;
+        } else if (arg == "--suffix-adaptive") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v == "on" || *v == "1" || *v == "true") {
+                opts.suffix_adaptive = true;
+            } else if (*v == "off" || *v == "0" || *v == "false") {
+                opts.suffix_adaptive = false;
+            } else {
+                err = "invalid --suffix-adaptive '" + std::string(*v) + "' (expected on|off)";
+                return false;
+            }
         } else if (arg == "--json-schema") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -2167,8 +2180,10 @@ int main(int argc, char** argv) {
         }
 
         if (dflash_drafter && suffix_drafter) {
+            engine::spec::CompositeDrafterConfig ccfg{};
+            ccfg.adaptive = opts.suffix_adaptive;
             composite_drafter = std::make_unique<engine::spec::CompositeDrafter>(
-                suffix_drafter.get(), dflash_drafter.get());
+                suffix_drafter.get(), dflash_drafter.get(), ccfg);
             runner->set_drafter(composite_drafter.get());
         } else if (dflash_drafter) {
             runner->set_drafter(dflash_drafter.get());
@@ -2184,10 +2199,12 @@ int main(int argc, char** argv) {
         }
 
         engine::TreeConfig tcfg{};
-        tcfg.alpha     = opts.tree_alpha;
-        tcfg.min_p     = opts.tree_min_p;
-        tcfg.max_nodes = std::clamp<uint32_t>(opts.spec_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
-        tcfg.pad_to    = (tcfg.max_nodes <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+        tcfg.score_scale = opts.tree_alpha;
+        tcfg.min_p       = opts.tree_min_p;
+        tcfg.max_nodes   = (opts.spec_draft_n_max == 0u)
+                               ? 0u
+                               : std::clamp<uint32_t>(opts.spec_draft_n_max + 1u, 1u, engine::DraftTree::kMaxNodes);
+        tcfg.pad_to      = (tcfg.max_nodes > 0u && tcfg.max_nodes <= 8u) ? 8u : engine::DraftTree::kMaxNodes;
         runner->set_tree_config(tcfg);
 
         if (!opts.json_schema_arg.empty()) {

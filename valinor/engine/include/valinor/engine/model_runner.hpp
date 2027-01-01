@@ -158,6 +158,23 @@ struct ForwardRequest {
     std::function<void(uint32_t, uint32_t, uint32_t, double)> on_prefill_progress;
 };
 
+enum class DecodeStepKind : uint8_t {
+    None    = 0,
+    Plain   = 1,
+    Drafted = 2,
+    Copied  = 3,
+};
+
+[[nodiscard]] inline std::string_view decode_step_kind_name(DecodeStepKind kind) noexcept {
+    switch (kind) {
+        case DecodeStepKind::None:    return "none";
+        case DecodeStepKind::Plain:   return "plain";
+        case DecodeStepKind::Drafted: return "drafted";
+        case DecodeStepKind::Copied:  return "copied";
+    }
+    return "none";
+}
+
 struct StepOutput {
     uint32_t                                                    accepted_count = 0;
     std::array<int32_t, runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_tokens{};
@@ -167,6 +184,12 @@ struct StepOutput {
     uint32_t                                                    prefilled_tokens      = 0;
     uint32_t                                                    seq_len_after         = 0;
     uint64_t                                                    step_seq              = 0;
+    DecodeStepKind                                              step_kind             = DecodeStepKind::Plain;
+    uint32_t                                                    rows_used             = 1u;
+    uint32_t                                                    guesses_offered       = 0u;
+    double                                                      draft_ms              = 0.0;
+    double                                                      verify_ms             = 0.0;
+    double                                                      host_ms               = 0.0;
 };
 
 struct BatchDecodeItem {
@@ -460,6 +483,14 @@ public:
     [[nodiscard]] virtual core::Status flush_deferred_drafter_work(
         uint32_t /*seq_id*/,
         bool /*force_sync*/ = false) {
+        return core::Status::Ok();
+    }
+    // Rebuilds/resyncs single-slot drafter state for `seq_id` from its trailing history
+    // so speculative drafting resumes immediately after concurrent overlap or for a chat
+    // that started during an overlap.
+    [[nodiscard]] virtual core::Status resync_drafter_for_seq(
+        uint32_t /*seq_id*/,
+        std::span<const int32_t> /*history_tokens*/) {
         return core::Status::Ok();
     }
     [[nodiscard]] virtual core::Result<StepOutput> speculative_step(

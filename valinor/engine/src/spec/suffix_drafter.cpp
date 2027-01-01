@@ -280,13 +280,115 @@ core::Status SuffixDrafter::commit_accepted(
 // ---------------------------------------------------------------------------
 // CompositeDrafter
 // ---------------------------------------------------------------------------
+uint32_t CompositeDrafter::match_length_bucket(uint32_t match_len) noexcept {
+    if (match_len <= 4u)  return 0u;
+    if (match_len <= 7u)  return 1u;
+    if (match_len <= 11u) return 2u;
+    if (match_len <= 19u) return 3u;
+    return 4u;
+}
+
 CompositeDrafter::CompositeDrafter(
     SuffixDrafter* suffix,
     IDrafter* neural,
     const CompositeDrafterConfig& cfg) noexcept
-    : suffix_(suffix), neural_(neural), cfg_(cfg) {}
+    : suffix_(suffix), neural_(neural), cfg_(cfg) {
+    reset_adaptive_stats();
+}
+
+void CompositeDrafter::reset_adaptive_stats() noexcept {
+    // Conservative cold-start priors (3 virtual trials) ensure noisy short matches never
+    // blindly override neural drafting while shadow updates rapidly promote high-hit classes.
+    static constexpr std::array<double, kNumMatchClasses> kPriorRates = {
+        0.30, // class 0: match_len <= 4
+        0.45, // class 1: match_len 5..7
+        0.60, // class 2: match_len 8..11
+        0.70, // class 3: match_len 12..19
+        0.70, // class 4: match_len >= 20
+    };
+    constexpr double kPriorTrials = 3.0;
+    for (size_t i = 0u; i < kNumMatchClasses; ++i) {
+        bucket_rates_[i].hits   = kPriorRates[i] * kPriorTrials;
+        bucket_rates_[i].trials = kPriorTrials;
+    }
+    recent_draft_tps_ = std::max(1.0, static_cast<double>(cfg_.initial_draft_tokens_per_step));
+    t_draft_step_ms_  = 10.0;
+    t_plain_step_ms_  = t_draft_step_ms_ * std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.5);
+    has_plain_timing_ = false;
+    has_draft_timing_ = false;
+    pending_shadow_   = PendingShadow{};
+}
+
+uint32_t CompositeDrafter::select_copy_length(double p, uint32_t max_avail) const noexcept {
+    if (max_avail == 0u) {
+        return 0u;
+    }
+    const uint32_t cap = std::min<uint32_t>(max_avail, DraftTree::kMaxNodes - 1u);
+    const double min_prob = std::clamp(static_cast<double>(cfg_.min_copy_token_prob), 0.01, 0.99);
+    const double pc = std::clamp(p, 0.0, 0.999);
+    uint32_t n = 1u;
+    double surv = pc;
+    while (n < cap && surv >= min_prob) {
+        ++n;
+        surv *= pc;
+    }
+    return n;
+}
+
+double CompositeDrafter::expected_copy_tokens(double p, uint32_t n_copy) noexcept {
+    const double pc = std::clamp(p, 0.0, 0.999);
+    double expected = 1.0; // Anchor verification always emits at least 1 token
+    double pk = pc;
+    for (uint32_t k = 0u; k < n_copy; ++k) {
+        expected += pk;
+        pk *= pc;
+    }
+    return expected;
+}
+
+void CompositeDrafter::observe_step_timing(
+    DraftProposalKind kind,
+    uint32_t /*accepted_tokens*/,
+    double step_ms) noexcept {
+    if (!std::isfinite(step_ms) || step_ms <= 0.0) {
+        return;
+    }
+    constexpr double kAlpha = 0.20;
+    if (kind == DraftProposalKind::Neural) {
+        if (!has_draft_timing_) {
+            t_draft_step_ms_  = step_ms;
+            has_draft_timing_ = true;
+            if (!has_plain_timing_) {
+                t_plain_step_ms_ =
+                    step_ms * std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.5);
+            }
+        } else {
+            t_draft_step_ms_ = (1.0 - kAlpha) * t_draft_step_ms_ + kAlpha * step_ms;
+        }
+    } else if (kind == DraftProposalKind::Copy || kind == DraftProposalKind::None) {
+        if (!has_plain_timing_) {
+            t_plain_step_ms_  = step_ms;
+            has_plain_timing_ = true;
+        } else {
+            t_plain_step_ms_ = (1.0 - kAlpha) * t_plain_step_ms_ + kAlpha * step_ms;
+        }
+    }
+}
+
+CompositeDrafterStats CompositeDrafter::stats() const noexcept {
+    CompositeDrafterStats out = stats_;
+    for (size_t i = 0u; i < kNumMatchClasses; ++i) {
+        out.class_rates[i] = bucket_rates_[i].rate();
+    }
+    out.recent_draft_tokens_per_step = recent_draft_tps_;
+    out.t_plain_step_ms              = t_plain_step_ms_;
+    out.t_draft_step_ms              = t_draft_step_ms_;
+    return out;
+}
 
 void CompositeDrafter::reset_state() noexcept {
+    last_proposal_kind_ = DraftProposalKind::None;
+    pending_shadow_     = PendingShadow{};
     if (suffix_ != nullptr) {
         suffix_->reset_state();
     }
@@ -296,6 +398,7 @@ void CompositeDrafter::reset_state() noexcept {
 }
 
 core::Status CompositeDrafter::observe_prompt(std::span<const int32_t> prompt_tokens) {
+    pending_shadow_ = PendingShadow{};
     if (suffix_ != nullptr) {
         if (auto st = suffix_->observe_prompt(prompt_tokens); !st.ok()) {
             return st;
@@ -339,19 +442,77 @@ core::Status CompositeDrafter::propose_tree(
             "CompositeDrafter has neither suffix nor neural drafter attached");
     }
 
+    pending_shadow_ = PendingShadow{};
+    const bool neural_available = (neural_ != nullptr) && !neural_->is_evicted();
+
     if (suffix_ != nullptr && suffix_enabled_ && suffix_->config().max_draft_len > 0u) {
         DraftTree suffix_tree{};
         if (auto st = suffix_->propose_tree(stream, anchor_token, nullptr, cfg, suffix_tree); !st.ok()) {
             return st;
         }
         const auto s = suffix_->stats();
-        const bool strong_suffix_hit =
-            (s.last_match_len >= cfg_.min_override_match_len) &&
-            (s.last_draft_len >= cfg_.min_override_draft_len);
-        if (strong_suffix_hit || neural_ == nullptr || neural_->is_evicted()) {
+        const uint32_t avail_copy = (suffix_tree.n_nodes > 1u) ? (suffix_tree.n_nodes - 1u) : 0u;
+
+        // Always record shadow candidate when a valid suffix match exists so commit_accepted()
+        // updates rate[class] after EVERY step — even when neural drafting runs!
+        if (s.last_match_len >= cfg_.adaptive_min_match_len && avail_copy > 0u) {
+            pending_shadow_.valid = true;
+            pending_shadow_.cls   = match_length_bucket(s.last_match_len);
+            pending_shadow_.len   = std::min<uint32_t>(avail_copy, DraftTree::kMaxNodes - 1u);
+            for (uint32_t i = 0u; i < pending_shadow_.len; ++i) {
+                pending_shadow_.tokens[i] = suffix_tree.tokens[1u + i];
+            }
+        }
+
+        if (!neural_available) {
             out_tree = suffix_tree;
             ++stats_.suffix_proposals;
+            last_proposal_kind_ = (out_tree.n_nodes > 1u) ? DraftProposalKind::Copy : DraftProposalKind::None;
             return core::Status::Ok();
+        }
+
+        if (!cfg_.adaptive) {
+            const bool strong_suffix_hit =
+                (s.last_match_len >= cfg_.min_override_match_len) &&
+                (s.last_draft_len >= cfg_.min_override_draft_len);
+            if (strong_suffix_hit) {
+                out_tree = suffix_tree;
+                ++stats_.suffix_proposals;
+                last_proposal_kind_ = (out_tree.n_nodes > 1u) ? DraftProposalKind::Copy : DraftProposalKind::None;
+                return core::Status::Ok();
+            }
+        } else if (pending_shadow_.valid) {
+            const double p_cls    = bucket_rates_[pending_shadow_.cls].rate();
+            const uint32_t n_copy = select_copy_length(p_cls, pending_shadow_.len);
+            const double exp_copy = expected_copy_tokens(p_cls, n_copy);
+            const double gain_copy  = exp_copy / std::max(0.01, t_plain_step_ms_);
+            const double gain_draft = recent_draft_tps_ / std::max(0.01, t_draft_step_ms_);
+
+            if (n_copy > 0u && gain_copy > gain_draft) {
+                // Trim suffix chain to the chosen adaptive copy length n_copy (<= 15)
+                if (n_copy < avail_copy) {
+                    std::array<int32_t, DraftTree::kMaxNodes> chain{};
+                    std::array<float,   DraftTree::kMaxNodes> probs{};
+                    chain[0] = anchor_token;
+                    probs[0] = 1.0f;
+                    for (uint32_t i = 0u; i < n_copy; ++i) {
+                        chain[1u + i] = suffix_tree.tokens[1u + i];
+                        probs[1u + i] = suffix_tree.draft_probs[1u + i];
+                    }
+                    out_tree = DraftTree::make_chain(
+                        std::span<const int32_t>(chain.data(), 1u + n_copy),
+                        std::span<const float>(probs.data(), 1u + n_copy),
+                        cfg.pad_to);
+                    if (auto st = out_tree.finalize_and_validate(); !st.ok()) {
+                        return st;
+                    }
+                } else {
+                    out_tree = suffix_tree;
+                }
+                ++stats_.suffix_proposals;
+                last_proposal_kind_ = DraftProposalKind::Copy;
+                return core::Status::Ok();
+            }
         }
     }
     if (neural_ == nullptr) {
@@ -361,16 +522,57 @@ core::Status CompositeDrafter::propose_tree(
             std::span<const int32_t>(&root_tok, 1u),
             std::span<const float>(&root_p, 1u),
             cfg.pad_to);
+        last_proposal_kind_ = DraftProposalKind::None;
         return out_tree.finalize_and_validate();
     }
 
     ++stats_.neural_proposals;
-    return neural_->propose_tree(stream, anchor_token, tapped_hidden_dev, cfg, out_tree);
+    auto st = neural_->propose_tree(stream, anchor_token, tapped_hidden_dev, cfg, out_tree);
+    if (st.ok()) {
+        last_proposal_kind_ = (out_tree.n_nodes > 1u) ? neural_->last_proposal_kind() : DraftProposalKind::None;
+    } else {
+        last_proposal_kind_ = DraftProposalKind::None;
+    }
+    return st;
 }
 
 core::Status CompositeDrafter::commit_accepted(
     std::span<const int32_t> accepted_tokens,
     std::span<const int32_t> accepted_slots) {
+    // Update running copy acceptance share rate[class] on EVERY step (including shadow neural steps!)
+    // using the exact right-censored geometric MLE:
+    //   - `matched` leading predicted copy tokens agreed with ground-truth accepted_tokens
+    //   - if a mismatch was observed inside min(accepted_tokens.size(), shadow_len), trials += matched + 1
+    //   - if all min(accepted_tokens.size(), shadow_len) tokens matched, trials += matched (right-censored)
+    if (pending_shadow_.valid && !accepted_tokens.empty()) {
+        const uint32_t lim = std::min<uint32_t>(
+            static_cast<uint32_t>(accepted_tokens.size()),
+            pending_shadow_.len);
+        uint32_t matched = 0u;
+        while (matched < lim && accepted_tokens[matched] == pending_shadow_.tokens[matched]) {
+            ++matched;
+        }
+        const bool saw_mismatch = (matched < lim);
+        const uint32_t obs_hits   = matched;
+        const uint32_t obs_trials = matched + (saw_mismatch ? 1u : 0u);
+        if (obs_trials > 0u) {
+            const double decay = std::clamp(static_cast<double>(cfg_.rate_decay), 0.10, 0.99);
+            auto& br = bucket_rates_[pending_shadow_.cls];
+            br.hits   = br.hits * decay + static_cast<double>(obs_hits);
+            br.trials = br.trials * decay + static_cast<double>(obs_trials);
+            ++stats_.shadow_updates;
+        }
+        pending_shadow_.valid = false;
+    }
+
+    // Track recent neural draft tokens/step EMA whenever neural draft drove the step
+    if (last_proposal_kind_ == DraftProposalKind::Neural && !accepted_tokens.empty()) {
+        constexpr double kDraftAlpha = 0.20;
+        recent_draft_tps_ =
+            (1.0 - kDraftAlpha) * recent_draft_tps_ +
+            kDraftAlpha * static_cast<double>(accepted_tokens.size());
+    }
+
     if (suffix_ != nullptr) {
         if (auto st = suffix_->commit_accepted(accepted_tokens, accepted_slots); !st.ok()) {
             return st;

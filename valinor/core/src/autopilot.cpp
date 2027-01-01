@@ -1194,7 +1194,9 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     }
     env_i32("VALINOR_DRAFT_N_MAX", ov.draft_n_max, &ov.src_draft_n_max);
     env_f64("VALINOR_TREE_ALPHA", ov.tree_alpha, ov.src_tree_alpha);
+    env_f64("VALINOR_DRAFT_SCORE_SCALE", ov.tree_alpha, ov.src_tree_alpha);
     env_f64("VALINOR_TREE_MIN_P", ov.tree_min_p, ov.src_tree_min_p);
+    env_f64("VALINOR_DRAFT_MIN_PATH_PROB", ov.tree_min_p, ov.src_tree_min_p);
     env_i32("VALINOR_SUFFIX_DEPTH", ov.suffix_lookup_depth, &ov.src_suffix_depth);
     env_i32("VALINOR_GEMM_SPLIT_K", ov.gemm_split_k, &ov.src_gemm_split_k);
     env_i32("VALINOR_TP_Q8_PREFILL_THRESHOLD", ov.tp_q8_prefill_threshold, &ov.src_tp_q8_prefill_threshold);
@@ -1388,9 +1390,9 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             }
         } else if (key == "--spec-draft-n-max") {
             cli_i32(0, ov.draft_n_max, &ov.src_draft_n_max);
-        } else if (key == "--tree-alpha") {
+        } else if (key == "--draft-score-scale" || key == "--tree-alpha") {
             cli_f64(0.0, ov.tree_alpha, ov.src_tree_alpha);
-        } else if (key == "--tree-min-p") {
+        } else if (key == "--draft-min-path-prob" || key == "--tree-min-p") {
             cli_f64(0.0, ov.tree_min_p, ov.src_tree_min_p);
         } else if (key == "--suffix-depth") {
             cli_i32(0, ov.suffix_lookup_depth, &ov.src_suffix_depth);
@@ -1557,6 +1559,7 @@ Result<TunedProfile> load_tuned_profile(
     read_opt_i32("n_ubatch", tp.n_ubatch);
     read_opt_i32("draft_n_max", tp.draft_n_max);
     read_opt_f64("tree_alpha", tp.tree_alpha);
+    read_opt_f64("draft_score_scale", tp.tree_alpha);
     read_opt_f64("tree_min_p", tp.tree_min_p);
     read_opt_i32("suffix_lookup_depth", tp.suffix_lookup_depth);
     read_opt_i32("gemm_split_k", tp.gemm_split_k);
@@ -1592,7 +1595,10 @@ Status save_tuned_profile(
     if (profile.n_batch.has_value())             j["n_batch"]             = *profile.n_batch;
     if (profile.n_ubatch.has_value())            j["n_ubatch"]            = *profile.n_ubatch;
     if (profile.draft_n_max.has_value())         j["draft_n_max"]         = *profile.draft_n_max;
-    if (profile.tree_alpha.has_value())          j["tree_alpha"]          = *profile.tree_alpha;
+    if (profile.tree_alpha.has_value()) {
+        j["draft_score_scale"] = *profile.tree_alpha;
+        j["tree_alpha"]        = *profile.tree_alpha;
+    }
     if (profile.tree_min_p.has_value())          j["tree_min_p"]          = *profile.tree_min_p;
     if (profile.suffix_lookup_depth.has_value()) j["suffix_lookup_depth"] = *profile.suffix_lookup_depth;
     if (profile.gemm_split_k.has_value())        j["gemm_split_k"]        = *profile.gemm_split_k;
@@ -3313,7 +3319,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     resolve_i32(ov.draft_n_max, ov.src_draft_n_max, tuned_draft, auto_draft_n, plan.draft_n_max, plan.src_draft_n_max);
     resolve_f64(ov.tree_alpha, ov.src_tree_alpha, tuned_alpha, 0.7, plan.tree_alpha, plan.src_tree_alpha);
     resolve_f64(ov.tree_min_p, ov.src_tree_min_p, tuned_min_p, 0.02, plan.tree_min_p, plan.src_tree_min_p);
-    resolve_i32(ov.suffix_lookup_depth, ov.src_suffix_depth, tuned_suffix, 8, plan.suffix_lookup_depth, plan.src_suffix_depth);
+    resolve_i32(ov.suffix_lookup_depth, ov.src_suffix_depth, tuned_suffix, 15, plan.suffix_lookup_depth, plan.src_suffix_depth);
     resolve_i32(ov.gemm_split_k, ov.src_gemm_split_k, tuned_splitk, 0, plan.gemm_split_k, plan.src_gemm_split_k);
     resolve_i32(ov.tp_q8_prefill_threshold, ov.src_tp_q8_prefill_threshold, tuned_tp_q8, 64,
                 plan.tp_q8_prefill_threshold, plan.src_tp_q8_prefill_threshold);
@@ -3595,7 +3601,7 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << " n_max=" << plan.draft_n_max << " (" << setting_source_name(plan.src_draft_n_max) << ")"
         << " tp_shard=" << (plan.tp_draft_shard ? "on" : "off")
         << " (" << setting_source_name(plan.src_tp_draft_shard) << ")"
-        << " alpha=" << std::fixed << std::setprecision(2) << plan.tree_alpha
+        << " score_scale=" << std::fixed << std::setprecision(2) << plan.tree_alpha
         << " (" << setting_source_name(plan.src_tree_alpha) << ")"
         << " min_p=" << std::setprecision(3) << plan.tree_min_p
         << " (" << setting_source_name(plan.src_tree_min_p) << ")"
@@ -3673,8 +3679,10 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["draft_n_max_source"]  = std::string(setting_source_name(plan.src_draft_n_max));
     j["tp_draft_shard"]        = plan.tp_draft_shard;
     j["tp_draft_shard_source"] = std::string(setting_source_name(plan.src_tp_draft_shard));
-    j["tree_alpha"]          = plan.tree_alpha;
-    j["tree_alpha_source"]   = std::string(setting_source_name(plan.src_tree_alpha));
+    j["draft_score_scale"]        = plan.tree_alpha;
+    j["draft_score_scale_source"] = std::string(setting_source_name(plan.src_tree_alpha));
+    j["tree_alpha"]               = plan.tree_alpha;
+    j["tree_alpha_source"]        = std::string(setting_source_name(plan.src_tree_alpha));
     j["tree_min_p"]          = plan.tree_min_p;
     j["tree_min_p_source"]   = std::string(setting_source_name(plan.src_tree_min_p));
     j["suffix_lookup_depth"] = plan.suffix_lookup_depth;

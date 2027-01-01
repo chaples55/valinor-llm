@@ -101,6 +101,36 @@ if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
 endif()
 
 # ---------------------------------------------------------------------------
+# Layer 4 (CPU-Only) — Shared Drafting Fixes (S0.2, S1.1–S1.5)
+# ---------------------------------------------------------------------------
+add_executable(valinor-test-draft-fixes-cpu
+    server/test_draft_fixes_cpu.cpp
+)
+
+target_include_directories(valinor-test-draft-fixes-cpu
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_link_libraries(valinor-test-draft-fixes-cpu
+    PRIVATE
+        valinor::server_core
+        valinor::engine
+        valinor::core
+        valinor::httplib
+        valinor::json
+        valinor::doctest
+        valinor::build_flags
+)
+
+add_test(NAME valinor-test-draft-fixes-cpu COMMAND valinor-test-draft-fixes-cpu)
+if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
+    set_tests_properties(valinor-test-draft-fixes-cpu PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
 # Layer 1 (WP-H5) — Structured Failure-Mode Diagnostics Fault Matrix (Mandate #6)
 # Exercises all 14 Mandatory Failure-Mode Diagnostic Matrix categories on CPU!
 # ---------------------------------------------------------------------------
@@ -638,4 +668,14 @@ add_test(
 add_test(
     NAME test_check_roofline_gate_dev_proxy
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/python/test_check_roofline_gate_dev_proxy.py"
+)
+
+add_test(
+    NAME bench_fixed_text_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/bench_fixed_text.py" --selftest
+)
+
+add_test(
+    NAME check_overlap_recovery_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_overlap_recovery.py" --selftest
 )

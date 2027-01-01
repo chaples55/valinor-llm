@@ -296,10 +296,10 @@ public:
 struct TreeConfig {
     static constexpr uint32_t kMaxExcludedDraftTokens = 8u;
 
-    float    alpha     = 1.0f;
-    float    min_p     = 0.0f;
-    uint32_t max_nodes = 15u;
-    uint32_t pad_to    = 16u;
+    float    score_scale = 0.7f; // Logit temperature/softening scale before softmax (> 0)
+    float    min_p       = 0.02f; // Whole-path cumulative probability pruning threshold in [0, 1]
+    uint32_t max_nodes   = 16u;  // Total tree rows including root anchor (16 = 1 anchor + 15 guesses)
+    uint32_t pad_to      = 16u;
     std::array<int32_t, kMaxExcludedDraftTokens> exclude_draft_tokens{};
     uint32_t exclude_draft_token_count = 0u;
 
@@ -333,11 +333,37 @@ struct DraftTree {
     void prune_excluded_tokens(std::span<const int32_t> excluded) noexcept;
 };
 
+enum class DraftProposalKind : uint8_t {
+    None   = 0,
+    Neural = 1,
+    Copy   = 2,
+};
+
+[[nodiscard]] inline std::string_view draft_proposal_kind_name(DraftProposalKind k) noexcept {
+    switch (k) {
+        case DraftProposalKind::None:   return "none";
+        case DraftProposalKind::Neural: return "neural";
+        case DraftProposalKind::Copy:   return "copy";
+    }
+    return "none";
+}
+
 class IDrafter {
 public:
     virtual ~IDrafter() = default;
 
     [[nodiscard]] virtual std::span<const uint32_t> target_tap_layers() const noexcept = 0;
+
+    // Kind of the most recent propose_tree() output (Neural vs Copy vs None).
+    [[nodiscard]] virtual DraftProposalKind last_proposal_kind() const noexcept {
+        return DraftProposalKind::Neural;
+    }
+
+    // Optional live step timing feedback for adaptive draft/copy selection.
+    virtual void observe_step_timing(
+        DraftProposalKind /*kind*/,
+        uint32_t /*accepted_tokens*/,
+        double /*step_ms*/) noexcept {}
 
     // Maximum trailing prompt window (in tokens) needed for prefill tap ingestion (e.g. DFlash2 SWA window).
     [[nodiscard]] virtual uint32_t tap_tail_window() const noexcept { return 2048u; }

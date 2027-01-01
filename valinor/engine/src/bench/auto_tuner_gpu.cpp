@@ -17,10 +17,10 @@ void apply_candidate_live(
     const AutoTuneCandidate& cand) {
     TreeConfig tcfg = runner.tree_config();
     tcfg.max_nodes  = std::clamp<uint32_t>(
-        static_cast<uint32_t>(std::max<int32_t>(1, cand.draft_n_max)), 1u, DraftTree::kMaxNodes);
-    tcfg.alpha      = static_cast<float>(std::clamp(cand.tree_alpha, 0.05, 1.0));
-    tcfg.min_p      = static_cast<float>(std::clamp(cand.tree_min_p, 0.0, 1.0));
-    tcfg.pad_to     = (tcfg.max_nodes <= 7u) ? 8u : DraftTree::kMaxNodes;
+        static_cast<uint32_t>(std::max<int32_t>(0, cand.draft_n_max)) + 1u, 1u, DraftTree::kMaxNodes);
+    tcfg.score_scale = static_cast<float>(std::clamp(cand.tree_alpha, 0.05, 1.0));
+    tcfg.min_p       = static_cast<float>(std::clamp(cand.tree_min_p, 0.0, 1.0));
+    tcfg.pad_to      = (tcfg.max_nodes <= 8u) ? 8u : DraftTree::kMaxNodes;
     runner.set_tree_config(tcfg);
 
     runner.set_gemm_split_k_override(static_cast<uint32_t>(std::max<int32_t>(0, cand.gemm_split_k)));

@@ -131,10 +131,10 @@ TEST_CASE("WP1.7 build_dfs_draft_tree: DFS Ordering, Primary Spine 0..k, Tree Ma
     set_s(3, 0, 0, 4.6f);
 
     TreeConfig cfg{};
-    cfg.alpha     = 0.85f;
-    cfg.min_p     = 0.05f;
-    cfg.max_nodes = 15u;
-    cfg.pad_to    = 16u;
+    cfg.score_scale = 0.85f;
+    cfg.min_p       = 0.05f;
+    cfg.max_nodes   = 15u;
+    cfg.pad_to      = 16u;
 
     auto res = build_dfs_draft_tree(42, slots, scores, K, cfg);
     REQUIRE_MESSAGE(res.ok(), res.status().to_string());
@@ -197,10 +197,10 @@ TEST_CASE("WP1.7 build_dfs_draft_tree: Unary-Only, Alpha/Min-P Pruning, Dedup & 
     slots[2].k = 0u;
 
     TreeConfig cfg{};
-    cfg.alpha     = 1.0f;
-    cfg.min_p     = 0.0f;
-    cfg.max_nodes = 8u;
-    cfg.pad_to    = 16u;
+    cfg.score_scale = 1.0f;
+    cfg.min_p       = 0.0f;
+    cfg.max_nodes   = 8u;
+    cfg.pad_to      = 16u;
 
     auto r1 = build_dfs_draft_tree(7, slots, {}, 0u, cfg);
     REQUIRE(r1.ok());
@@ -214,13 +214,20 @@ TEST_CASE("WP1.7 build_dfs_draft_tree: Unary-Only, Alpha/Min-P Pruning, Dedup & 
     }
     CHECK(root_child_10_count == 1u);
 
-    // High min_p=0.99 prunes runner-up branches cleanly -> pure spine!
+    // Strict whole-path min_p=0.29 prunes lower-prob branches cleanly -> keeps top child 10!
+    // Extreme min_p=0.99 prunes all children -> root-only tree!
     TreeConfig strict_cfg = cfg;
-    strict_cfg.min_p      = 0.99f;
+    strict_cfg.min_p      = 0.29f;
     strict_cfg.max_nodes  = 4u;
     auto r2 = build_dfs_draft_tree(7, slots, {}, 0u, strict_cfg);
     REQUIRE(r2.ok());
     CHECK(r2.value().tokens[1] == 10);
+
+    TreeConfig ultra_cfg = cfg;
+    ultra_cfg.min_p      = 0.99f;
+    auto r2b = build_dfs_draft_tree(7, slots, {}, 0u, ultra_cfg);
+    REQUIRE(r2b.ok());
+    CHECK(r2b.value().n_nodes == 1u);
 
     // max_nodes == 1 (root only) and empty slots
     TreeConfig single_cfg{1.0f, 0.0f, 1u, 16u};
@@ -348,7 +355,12 @@ TEST_CASE("WP1.7 CompositeDrafter: Suffix Fast-Path Override & Neural Fallback D
     REQUIRE(sdr.ok());
     StubNeuralDrafter neural;
 
-    CompositeDrafter comp(&sdr.value(), &neural, CompositeDrafterConfig{4u, 2u});
+    // Test explicit fixed-threshold mode (adaptive = false) + adaptive mode coverage
+    CompositeDrafterConfig fixed_cfg{};
+    fixed_cfg.min_override_match_len = 4u;
+    fixed_cfg.min_override_draft_len = 2u;
+    fixed_cfg.adaptive               = false;
+    CompositeDrafter comp(&sdr.value(), &neural, fixed_cfg);
     CHECK(comp.target_tap_layers().size() == 2u);
     CHECK(comp.resident_vram_bytes() == 4096u);
 
@@ -823,16 +835,17 @@ TEST_CASE("WP1.7 Zone 1 Edge Cases: TreeBuilder Tie-Breaks, Suffix Limits, XGram
         // Depth-1 equal-prob children sorted by lowest token_id first: 40 before 50!
         CHECK(r_tie.value().tokens[1] == 40);
 
-        // Depth tie-break: equal priority AND equal cond_prob across depths (alpha=1.0, slot0 prob=1.0, slot1 prob=0.5, slot2 prob=1.0 -> depth 1 vs depth 2)
+        // Depth tie-break: equal whole-path priority (0.5) AND equal cond_prob across depths
+        // (slot0: single token prob=1.0 -> depth-1 path=1.0; slot1: two equal logits prob=0.5 -> depth-2 path=0.5;
+        //  vs slot0 two equal logits prob=0.5 & slot1 single token prob=1.0 -> depth-1 path=0.5, depth-2 path=0.5)
         std::vector<CandidateSlot> depth_tie(2u);
         depth_tie[0].k = 2u;
         depth_tie[0].token_ids = {10, 20};
         depth_tie[0].unary_logits = {0.0f, 0.0f}; // probs 0.5, 0.5
-        depth_tie[1].k = 2u;
-        depth_tie[1].token_ids = {30, 40};
-        depth_tie[1].unary_logits = {0.0f, 0.0f}; // probs 0.5, 0.5 -> priority 0.25 at depth 2
-        // With alpha = 2.0: depth-1 edge has priority = 1.0 * 2.0 * 0.5 = 1.0; depth-2 edge has priority = 1.0 * 2.0 * 0.5 = 1.0, SAME priority AND SAME cond_prob=0.5, DIFFERENT depth (1 < 2)!
-        auto r_dtie = build_dfs_draft_tree(1, depth_tie, {}, 0u, TreeConfig{2.0f, 0.0f, 5u, 16u});
+        depth_tie[1].k = 1u;
+        depth_tie[1].token_ids = {30};
+        depth_tie[1].unary_logits = {0.0f}; // prob 1.0 -> depth-2 path = 0.5 (ties depth-1 sibling path=0.5!)
+        auto r_dtie = build_dfs_draft_tree(1, depth_tie, {}, 0u, TreeConfig{1.0f, 0.0f, 5u, 16u});
         REQUIRE(r_dtie.ok());
         CHECK(r_dtie.value().n_nodes == 5u);
     }

@@ -256,6 +256,10 @@ public:
         uint32_t seq_id,
         bool force_sync = false) override;
 
+    [[nodiscard]] core::Status resync_drafter_for_seq(
+        uint32_t seq_id,
+        std::span<const int32_t> history_tokens) override;
+
     // Executes one complete speculative step inside HotLoopGuard:
     //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->
     //   skip/invoke k_kv_compact_tail -> ingest_taps -> commit_accepted.

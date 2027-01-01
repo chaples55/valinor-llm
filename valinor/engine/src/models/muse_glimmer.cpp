@@ -8654,6 +8654,83 @@ core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id
     return core::Status::Ok();
 }
 
+core::Status MuseGlimmerRunner::resync_drafter_for_seq(
+    uint32_t seq_id,
+    std::span<const int32_t> history_tokens) {
+    if (!loaded_ || drafter_ == nullptr) {
+        return core::Status::Ok();
+    }
+    clear_pending_taps();
+    drafter_->reset_state();
+    if (auto st = drafter_->observe_prompt(history_tokens); !st.ok()) {
+        return st;
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (drafter_->is_evicted()) {
+        if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
+            return st;
+        }
+    }
+    if (!drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty()) {
+        const uint32_t cur_len = kv_manager_.seq_len(seq_id);
+        const bool swa_intact  = (spec_.swa_window == 0u || cur_len <= spec_.swa_window);
+        const auto it          = seq_tokens_.find(seq_id);
+        if (swa_intact && cur_len > 0u && it != seq_tokens_.end() && it->second.tokens.size() == cur_len) {
+            const uint32_t drafter_win = std::max<uint32_t>(1u, drafter_->tap_tail_window());
+            const uint32_t win = std::min<uint32_t>(
+                cur_len, std::min<uint32_t>(drafter_win, std::min<uint32_t>(max_batch_tokens_, 512u)));
+            if (win > 0u) {
+                const uint32_t keep_len = cur_len - win;
+                if (auto tr = kv_manager_.truncate_seq(seq_id, keep_len); !tr.ok()) {
+                    return tr;
+                }
+                auto alloc = allocate_slots_with_pin_reclaim(seq_id, win);
+                if (!alloc.ok()) {
+                    return alloc.status();
+                }
+                if (auto cow = apply_kv_cow_copies(alloc.value().cow_copies); !cow.ok()) {
+                    return cow;
+                }
+                const std::span<const int32_t> tail_toks(
+                    it->second.tokens.data() + keep_len, static_cast<size_t>(win));
+                StepOutput dummy_out{};
+                if (auto st = execute_forward_batch(
+                        seq_id,
+                        tail_toks,
+                        alloc.value().write_slots,
+                        alloc.value().full_block_table,
+                        alloc.value().swa_block_table,
+                        alloc.value().start_pos,
+                        alloc.value().new_len,
+                        SamplingConfig{},
+                        /*use_static_graph=*/false,
+                        /*run_lm_head=*/false,
+                        /*is_tree_verify=*/false,
+                        /*tree=*/nullptr,
+                        /*capture_taps=*/true,
+                        {},
+                        {},
+                        dummy_out); !st.ok()) {
+                    return st;
+                }
+                if (auto st = drafter_->ingest_taps(
+                        tp_world_.stream(0),
+                        rank0_tap_ptrs_cache_.data(),
+                        static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
+                        win,
+                        nullptr); !st.ok()) {
+                    return st;
+                }
+                tp_world_.stream(0).flush();
+            }
+        }
+    }
+#else
+    (void)seq_id;
+#endif
+    return core::Status::Ok();
+}
+
 core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     uint32_t seq_id,
     int32_t anchor_token,
@@ -8676,6 +8753,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     }
 
     runtime::HotLoopGuard hot_guard;
+    const auto t_step_start = std::chrono::steady_clock::now();
 
     if (auto st = flush_deferred_drafter_work_impl(seq_id, /*sync_stream=*/false); !st.ok()) {
         return st;
@@ -8689,8 +8767,9 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         }
     }
 
-    // 1. Propose DFS-ordered 15-node padded draft tree
+    // 1. Propose DFS-ordered draft tree
     DraftTree tree{};
+    const auto t_draft_start = std::chrono::steady_clock::now();
     {
         bench::RooflineProfiler::ScopedHostPhase p_draft(
             &roofline_profiler_, bench::Phase::Draft, drafter_->resident_vram_bytes());
@@ -8705,6 +8784,10 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                 std::span<const int32_t>(tree_cfg_.exclude_draft_tokens.data(), exc_n));
         }
     }
+    const auto t_draft_end = std::chrono::steady_clock::now();
+    const DraftProposalKind prop_kind = drafter_->last_proposal_kind();
+    const double draft_ms = std::chrono::duration<double, std::milli>(t_draft_end - t_draft_start).count();
+    double verify_ms = 0.0;
 
     // 2. Fast T=1 decode fallback when drafter produced 0 continuations (e.g. always-on
     //    SuffixDrafter miss without a neural drafter) so zero-VRAM suffix drafting adds
@@ -8734,7 +8817,9 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         dec_req.grammar_bitmask  = mask_1tok;
         dec_req.history_tokens   = history_tokens;
 
+        const auto t_v0 = std::chrono::steady_clock::now();
         auto dec_res = decode_step(dec_req);
+        verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
         if (!dec_res.ok()) {
             return dec_res.status();
         }
@@ -8763,8 +8848,10 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
             (seq_tokens_.find(seq_id) != seq_tokens_.end())
                 ? (seq_tokens_[seq_id].tokens.size() / kernels::kKvBlockSize)
                 : 0u;
+        const auto t_v0 = std::chrono::steady_clock::now();
         auto ver_res = verify_tree_with_constraints_impl(
             seq_id, tree, sampling, capture_taps, mask_span, history_tokens, defer_prefix_for_grammar);
+        verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
         if (!ver_res.ok()) {
             return ver_res.status();
         }
@@ -8892,6 +8979,26 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     if (dma_timing_enabled_) {
         flush_dma_timing(false);
     }
+
+    const double total_step_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step_start).count();
+    const double host_ms = std::max(0.0, total_step_ms - draft_ms - verify_ms);
+    out.rows_used       = (tree.n_nodes > 1u) ? tree.n_nodes : 1u;
+    out.guesses_offered = (tree.n_nodes > 1u) ? (tree.n_nodes - 1u) : 0u;
+    if (tree.n_nodes <= 1u) {
+        out.step_kind = DecodeStepKind::Plain;
+    } else if (prop_kind == DraftProposalKind::Copy) {
+        out.step_kind = DecodeStepKind::Copied;
+    } else {
+        out.step_kind = DecodeStepKind::Drafted;
+    }
+    out.draft_ms  = draft_ms;
+    out.verify_ms = verify_ms;
+    out.host_ms   = host_ms;
+    drafter_->observe_step_timing(
+        (tree.n_nodes <= 1u) ? DraftProposalKind::None : prop_kind,
+        out.accepted_count,
+        total_step_ms);
 
     return out;
 }

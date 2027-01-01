@@ -6221,6 +6221,10 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
     }
 
     const uint32_t ws     = world_size();
+    clear_pending_taps();
+    if (drafter_ != nullptr) {
+        drafter_->reset_state();
+    }
     const uint32_t stride = (n_attn_layers_ > 0u) ? ranks_[0].kv_pools.max_full_blocks_per_seq() : 1u;
     std::vector<int32_t>  toks(B, 0);
     std::vector<uint32_t> rec_slots(B, 0u);
@@ -6931,6 +6935,27 @@ core::Status NemotronHMoeRunner::flush_deferred_drafter_work(uint32_t seq_id, bo
 #endif
 }
 
+core::Status NemotronHMoeRunner::resync_drafter_for_seq(
+    uint32_t /*seq_id*/,
+    std::span<const int32_t> history_tokens) {
+    if (!loaded_ || drafter_ == nullptr) {
+        return core::Status::Ok();
+    }
+    clear_pending_taps();
+    drafter_->reset_state();
+    if (auto st = drafter_->observe_prompt(history_tokens); !st.ok()) {
+        return st;
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (drafter_->is_evicted()) {
+        if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0u), ranks_[0].arena); !st.ok()) {
+            return st;
+        }
+    }
+#endif
+    return core::Status::Ok();
+}
+
 core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
     uint32_t seq_id,
     int32_t anchor_token,
@@ -6939,20 +6964,25 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
     if (!loaded_ || drafter_ == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "NemotronHMoeRunner::speculative_step requires loaded runner & drafter");
     }
+    const auto t_step_start = std::chrono::steady_clock::now();
     if (auto st = flush_deferred_drafter_work(seq_id, false); !st.ok()) {
         return st;
     }
 
     TreeConfig eff_cfg = tree_cfg_;
-    if (eff_cfg.max_nodes == 0u) eff_cfg.max_nodes = 7u;
-    if (eff_cfg.pad_to < eff_cfg.max_nodes + 1u) {
-        eff_cfg.pad_to = (eff_cfg.max_nodes <= 7u) ? 8u : DraftTree::kMaxNodes;
+    if (eff_cfg.max_nodes == 0u) eff_cfg.max_nodes = 8u;
+    if (eff_cfg.pad_to < eff_cfg.max_nodes) {
+        eff_cfg.pad_to = (eff_cfg.max_nodes <= 8u) ? 8u : DraftTree::kMaxNodes;
     }
 
     DraftTree tree{};
+    const auto t_draft_start = std::chrono::steady_clock::now();
     if (auto st = drafter_->propose_tree(tp_world_.stream(0u), anchor_token, nullptr, eff_cfg, tree); !st.ok()) {
         return st;
     }
+    const auto t_draft_end = std::chrono::steady_clock::now();
+    const DraftProposalKind prop_kind = drafter_->last_proposal_kind();
+    const double draft_ms = std::chrono::duration<double, std::milli>(t_draft_end - t_draft_start).count();
     if (eff_cfg.exclude_draft_token_count > 0u) {
         const uint32_t exc_n = std::min<uint32_t>(
             eff_cfg.exclude_draft_token_count, TreeConfig::kMaxExcludedDraftTokens);
@@ -6967,7 +6997,9 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
         dec.capture_taps     = !tap_layer_to_slot_.empty();
         dec.use_prefix_cache = false;
         dec.history_tokens   = history_tokens;
+        const auto t_v0 = std::chrono::steady_clock::now();
         auto dr = decode_step(dec);
+        const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
         if (!dr.ok()) return dr.status();
         if (!tap_layer_to_slot_.empty() && !drafter_->is_evicted()) {
             const auto tptrs = tap_buffers_dev(0u);
@@ -6979,7 +7011,16 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
         (void)drafter_->commit_accepted(
             std::span<const int32_t>(&dr.value().next_token, 1u),
             std::span<const int32_t>(&s0, 1u));
-        return dr;
+        auto plain_out = dr.value();
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step_start).count();
+        plain_out.step_kind       = DecodeStepKind::Plain;
+        plain_out.rows_used       = 1u;
+        plain_out.guesses_offered = 0u;
+        plain_out.draft_ms        = draft_ms;
+        plain_out.verify_ms       = verify_ms;
+        plain_out.host_ms         = std::max(0.0, total_ms - draft_ms - verify_ms);
+        drafter_->observe_step_timing(DraftProposalKind::None, 1u, total_ms);
+        return plain_out;
     }
 
     const bool has_grammar = (grammar_matcher_ != nullptr) && grammar_matcher_->valid() &&
@@ -6995,10 +7036,12 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
     }
 
     const uint32_t base_len = kv_mgr_.seq_len(seq_id);
+    const auto t_v0 = std::chrono::steady_clock::now();
     auto vr = verify_tree_with_constraints_impl(
         seq_id, tree, sampling, /*capture_taps=*/!tap_layer_to_slot_.empty(),
         mask_span, history_tokens, /*capture_header_taps=*/false,
         /*defer_rec_commit=*/has_grammar);
+    const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
     if (!vr.ok()) return vr.status();
 
     auto out = vr.value();
@@ -7045,6 +7088,15 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
             std::span<const int32_t>(out.accepted_slots.data(), valid_acc)); !st.ok()) {
         return st;
     }
+    const double total_step_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step_start).count();
+    out.step_kind       = (prop_kind == DraftProposalKind::Copy) ? DecodeStepKind::Copied : DecodeStepKind::Drafted;
+    out.rows_used       = tree.n_nodes;
+    out.guesses_offered = tree.n_nodes - 1u;
+    out.draft_ms        = draft_ms;
+    out.verify_ms       = verify_ms;
+    out.host_ms         = std::max(0.0, total_step_ms - draft_ms - verify_ms);
+    drafter_->observe_step_timing(prop_kind, valid_acc, total_step_ms);
     return out;
 }
 
