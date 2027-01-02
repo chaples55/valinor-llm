@@ -2735,7 +2735,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
     const uint32_t mem_size = mctx_cur->get_size();
 
-    const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t n_batch_toks = std::max<int64_t>(0, conv_input->ne[0] - state_cols);
+    const int64_t n_slots      = std::min<int64_t>((int64_t) cparams.n_rs_seq, n_batch_toks) + 1;
 
     for (int64_t slot = 0; slot < n_slots; ++slot) {
         const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
@@ -2873,7 +2874,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         const int64_t kern_m  = hparams.ple_conv_kernel;
         const int64_t dil_m   = hparams.ple_ngram_size;
         const int64_t hist_m  = (kern_m - 1) * dil_m;
-        const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_slots = std::min<int64_t>((int64_t) cparams.n_rs_seq, (int64_t) n_tokens) + 1;
         const int64_t n_tail  = hist_m + n_slots - 1;   // the tokens whose norm the rollback slots keep
         ggml_tensor * norm_w  = model.layers[il].ple_norm_conv;
         if (mix_on && ubatch.n_seqs == 1 && n_tokens > 256 && n_tokens >= n_tail && n_embd % 128 == 0 && n_embd > 1024 &&

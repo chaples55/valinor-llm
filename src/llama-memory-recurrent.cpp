@@ -228,6 +228,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].seq_id.clear();
         cells[i].src = -1;
         cells[i].tail = -1;
+        cells[i].last_n_tokens = 0;
     }
 
     head = 0;
@@ -395,6 +396,17 @@ bool llama_memory_recurrent::seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llam
                 const bool pending = rs_idx[seq_id] != 0;
                 // the deferred S states can only drop tokens still kept as inputs
                 if (gdn_replay && rollback > (llama_pos) replay_n[seq_id]) {
+                    LLAMA_LOG_WARN("%s: refusing rollback of %d tokens for seq %d: exceeds replayable window (%u tokens)\n",
+                            __func__, (int) rollback, seq_id, replay_n[seq_id]);
+                    return false;
+                }
+                // without gdn_replay, recurrent S snapshots write min(n_toks, n_rs_seq + 1) slots (0..n_toks-1)
+                // and conv states write min(n_rs_seq, n_toks) + 1 slots (0..n_toks); refuse rollbacks that
+                // exceed the snapshots written by the last batch instead of reading stale/unwritten slots
+                if (!gdn_replay && rollback >= (llama_pos) cell.last_n_tokens) {
+                    LLAMA_LOG_WARN("%s: refusing rollback of %d tokens for seq %d: last batch had only %u tokens (max rollback %u with LLAMA_GDN_REPLAY=0)\n",
+                            __func__, (int) rollback, seq_id, cell.last_n_tokens,
+                            cell.last_n_tokens > 0 ? cell.last_n_tokens - 1 : 0);
                     return false;
                 }
                 if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
@@ -440,6 +452,7 @@ bool llama_memory_recurrent::seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llam
                 }
                 cells[i].pos = -1;
                 cells[i].src = -1;
+                cells[i].last_n_tokens = 0;
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -485,6 +498,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             if (cell_dst.seq_id.empty()) {
                 cell_dst.pos = -1;
                 cell_dst.src = -1;
+                cell_dst.last_n_tokens = 0;
                 used -= 1;
             }
         }
@@ -543,6 +557,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 
             cells[i].pos = -1;
             cells[i].src = -1;
+            cells[i].last_n_tokens = 0;
             cells[i].seq_id.clear();
 
             if (new_head == size){
@@ -774,6 +789,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                     if (old_cell.seq_id.empty()) {
                         old_cell.pos = -1;
                         old_cell.src = -1;
+                        old_cell.last_n_tokens = 0;
                     }
                 }
                 cell.tail = seq_id;
@@ -935,6 +951,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.pos_after_embd, src_cell.pos_after_embd);
             std::swap(dst_cell.src, src_cell.src);
+            std::swap(dst_cell.last_n_tokens, src_cell.last_n_tokens);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -969,6 +986,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
         cell.pos = last_pos;
         cell.pos_after_embd = is_embd;
+        cell.last_n_tokens = n_seq_tokens;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1415,6 +1433,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         uint32_t cell_id = head + i;
         // make sure the recurrent states will keep their restored state
         cells[cell_id].src = cell_id;
+        cells[cell_id].last_n_tokens = 0;
     }
 
     return true;

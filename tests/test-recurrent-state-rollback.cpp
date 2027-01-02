@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -474,6 +475,218 @@ static test_status test_rollback(const common_params & params, llama_model * mod
     return test_status::PASS;
 }
 
+// Issue #31 Point 1:
+//   (a) qwen4exp conv state copies must write only min(n_rs_seq, batch_tokens) + 1 slots
+//       (not n_rs_seq + 1 = 32 slots for a 4-token verify batch with n_rs_seq = 31).
+//   (b) Rollbacks longer than the last batch must be cleanly refused both with
+//       LLAMA_GDN_REPLAY=1 and LLAMA_GDN_REPLAY=0 (no silent state corruption).
+static test_status test_conv_slots_and_overlong_rollback(const common_params & params, llama_model * model, uint8_t fill) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    char arch_buf[64] = {};
+    const bool is_qwen4exp =
+        llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf)) > 0 &&
+        std::strcmp(arch_buf, "qwen4exp") == 0;
+
+    struct conv_copy_counter {
+        bool active = false;
+        std::map<std::string, int64_t> r_copies_by_layer;
+        std::map<std::string, int64_t> p_copies_by_layer;
+    } counter;
+
+    const auto cb_count = [](struct ggml_tensor * t, bool ask, void * user) -> bool {
+        if (!ask || t == nullptr || user == nullptr) {
+            return false;
+        }
+        auto * ctr = static_cast<conv_copy_counter *>(user);
+        if (!ctr->active || t->op != GGML_OP_CPY || t->src[0] == nullptr || t->src[1] == nullptr) {
+            return false;
+        }
+        // Only count build_conv_state_at slot copies (src[0] is a 3D tail view of conv_input),
+        // excluding build_rs's extra-state gather CPY (whose src[0] is GGML_OP_GET_ROWS).
+        if (t->src[0]->op != GGML_OP_VIEW) {
+            return false;
+        }
+        const ggml_tensor * base = t->src[1];
+        while (base->view_src != nullptr) {
+            base = base->view_src;
+        }
+        if (std::strncmp(base->name, "cache_r_l", 9) == 0) {
+            ctr->r_copies_by_layer[base->name] += 1;
+        } else if (std::strncmp(base->name, "cache_ple_r_l", 13) == 0) {
+            ctr->p_copies_by_layer[base->name] += 1;
+        }
+        return false;
+    };
+
+    constexpr uint32_t n_rs_seq   = 31; // matches --spec-ngram-mod-n-max 31
+    constexpr uint32_t n_prompt   = 20;
+    constexpr uint32_t n_verify   = 4;  // 1 anchor + 3 draft tokens
+    constexpr uint32_t n_rollback = 3;
+
+    auto make_ctx_31 = [&](bool with_cb) {
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_seq_max = 1;
+        cparams.n_rs_seq  = n_rs_seq;
+        cparams.n_ctx     = 256;
+        cparams.n_batch   = 64;
+        cparams.n_ubatch  = 64;
+        if (with_cb) {
+            cparams.cb_eval           = cb_count;
+            cparams.cb_eval_user_data = &counter;
+        }
+        return init_ctx(model, cparams, fill);
+    };
+
+    llama_context_ptr ctx     = make_ctx_31(true);
+    llama_context_ptr ctx_ref = make_ctx_31(false);
+    if (!ctx || !ctx_ref) {
+        LOG_ERR("%s: failed to init contexts\n", __func__);
+        return test_status::FAIL;
+    }
+    if (llama_n_rs_seq(ctx.get()) < n_rs_seq) {
+        LOG_INF("%s: skipping because n_rs_seq=%u < %u\n", __func__, llama_n_rs_seq(ctx.get()), n_rs_seq);
+        return test_status::SKIP;
+    }
+
+    const auto tok = [&](llama_pos pos) {
+        return (llama_token) ((13 * (uint32_t) pos + 5) % (uint32_t) n_vocab);
+    };
+
+    // 1. Prefill 20 tokens [0..19] in both ctx and ctx_ref
+    {
+        common_batch b_ctx(ctx.get());
+        common_batch b_ref(ctx_ref.get());
+        for (uint32_t p = 0; p < n_prompt; ++p) {
+            b_ctx.add(tok(p), p, 0, false);
+            b_ref.add(tok(p), p, 0, false);
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b_ctx.get()) != 0 ||
+            llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, b_ref.get()) != 0) {
+            LOG_ERR("%s: initial prompt decode failed\n", __func__);
+            return test_status::FAIL;
+        }
+    }
+
+    // 2. Decode a 4-token verify batch [20..23] in ctx (counting conv-state CPY ops),
+    //    and only the anchor token [20] in ctx_ref.
+    counter.r_copies_by_layer.clear();
+    counter.p_copies_by_layer.clear();
+    counter.active = true;
+    {
+        common_batch b_ver(ctx.get());
+        for (uint32_t i = 0; i < n_verify; ++i) {
+            const llama_pos p = (llama_pos) (n_prompt + i);
+            b_ver.add(tok(p), p, 0, i + 1 == n_verify);
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b_ver.get()) != 0) {
+            counter.active = false;
+            LOG_ERR("%s: verify batch decode failed\n", __func__);
+            return test_status::FAIL;
+        }
+    }
+    counter.active = false;
+
+    if (!decode_one(ctx_ref.get(), tok(n_prompt), n_prompt)) {
+        LOG_ERR("%s: ref anchor decode failed\n", __func__);
+        return test_status::FAIL;
+    }
+
+    bool failed = false;
+
+    // 2a. On qwen4exp, conv-state CPY ops per layer MUST be min(n_rs_seq, n_verify) + 1 = 5 (NOT 32!).
+    if (is_qwen4exp) {
+        const int64_t expected_slots = std::min<int64_t>(n_rs_seq, n_verify) + 1;
+        if (counter.r_copies_by_layer.empty()) {
+            LOG_ERR("%s: expected cache_r_l* CPY ops for qwen4exp, observed 0\n", __func__);
+            failed = true;
+        }
+        for (const auto & [lname, count] : counter.r_copies_by_layer) {
+            if (count != expected_slots) {
+                LOG_ERR("%s: qwen4exp layer '%s' emitted %lld conv-state CPY ops for %u-token batch (n_rs_seq=%u), expected %lld\n",
+                        __func__, lname.c_str(), (long long) count, n_verify, n_rs_seq, (long long) expected_slots);
+                failed = true;
+                break;
+            }
+        }
+        for (const auto & [lname, count] : counter.p_copies_by_layer) {
+            if (count != expected_slots) {
+                LOG_ERR("%s: qwen4exp PLE layer '%s' emitted %lld conv-state CPY ops for %u-token batch (n_rs_seq=%u), expected %lld\n",
+                        __func__, lname.c_str(), (long long) count, n_verify, n_rs_seq, (long long) expected_slots);
+                failed = true;
+                break;
+            }
+        }
+        if (!failed) {
+            LOG_INF("%s: qwen4exp conv-state CPY count verified (%lld slots/layer across %zu GDN layers)\n",
+                    __func__, (long long) expected_slots, counter.r_copies_by_layer.size());
+        }
+    }
+
+    // 3. Overlong rollback (> n_verify) MUST be refused cleanly in BOTH LLAMA_GDN_REPLAY=1 and LLAMA_GDN_REPLAY=0!
+    auto * mem = llama_get_memory(ctx.get());
+    const llama_pos overlong_p0 = (llama_pos) (n_prompt + n_verify - (n_verify + 2)); // rollback = 6 > 4
+    if (llama_memory_seq_rm(mem, 0, overlong_p0, -1)) {
+        LOG_ERR("%s: overlong rollback of %u tokens after %u-token batch was erroneously accepted!\n",
+                __func__, n_verify + 2, n_verify);
+        return test_status::FAIL;
+    }
+
+    // When LLAMA_GDN_REPLAY=0, non-replay S snapshot writes only min(n_verify, K) = 4 slots (0..3),
+    // so rollback == n_verify (slot 4) is ALSO unwritten and must be refused cleanly.
+    const char * replay_env = std::getenv("LLAMA_GDN_REPLAY");
+    const bool replay_off = replay_env != nullptr && std::atoi(replay_env) == 0;
+    if (replay_off) {
+        const llama_pos exact_batch_p0 = (llama_pos) n_prompt; // rollback = 4 == n_verify
+        if (llama_memory_seq_rm(mem, 0, exact_batch_p0, -1)) {
+            LOG_ERR("%s: LLAMA_GDN_REPLAY=0 rollback == last_batch (%u tokens) was erroneously accepted!\n",
+                    __func__, n_verify);
+            return test_status::FAIL;
+        }
+    }
+
+    if (failed) {
+        return test_status::FAIL;
+    }
+
+    if (llama_memory_seq_pos_max(mem, 0) != (llama_pos) (n_prompt + n_verify - 1)) {
+        LOG_ERR("%s: refused overlong rollback mutated seq pos_max (got %d, expected %u)\n",
+                __func__, llama_memory_seq_pos_max(mem, 0), n_prompt + n_verify - 1);
+        return test_status::FAIL;
+    }
+
+    // 4. Valid speculative rollback (rollback = 3 <= n_verify - 1) MUST succeed and match ctx_ref!
+    const llama_pos valid_p0 = (llama_pos) (n_prompt + n_verify - n_rollback); // pos 21
+    if (!llama_memory_seq_rm(mem, 0, valid_p0, -1)) {
+        LOG_ERR("%s: valid rollback of %u tokens after %u-token batch failed\n", __func__, n_rollback, n_verify);
+        return test_status::FAIL;
+    }
+
+    constexpr float nmse_eps = 1e-4f;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const llama_pos p = valid_p0 + (llama_pos) i;
+        const llama_token t = tok(p + 50);
+        if (!decode_one(ctx.get(), t, p) || !decode_one(ctx_ref.get(), t, p)) {
+            LOG_ERR("%s: post-rollback replay failed at pos %d\n", __func__, p);
+            return test_status::FAIL;
+        }
+        const float * l_got = llama_get_logits_ith(ctx.get(), 0);
+        const float * l_ref = llama_get_logits_ith(ctx_ref.get(), 0);
+        if (!l_got || !l_ref) {
+            LOG_ERR("%s: missing logits after rollback at pos %d\n", __func__, p);
+            return test_status::FAIL;
+        }
+        const double err = nmse(l_got, l_ref, n_vocab);
+        if (err > nmse_eps) {
+            LOG_ERR("%s: post-rollback logits mismatch at pos %d (nmse %g)\n", __func__, p, err);
+            return test_status::FAIL;
+        }
+    }
+
+    LOG_INF("%s: conv slots & overlong rollback guard verified (replay_off=%d)\n", __func__, replay_off ? 1 : 0);
+    return test_status::PASS;
+}
+
 static test_status merge_status(test_status a, test_status b) {
     if (a == test_status::FAIL || b == test_status::FAIL) {
         return test_status::FAIL;
@@ -485,8 +698,9 @@ static test_status merge_status(test_status a, test_status b) {
 }
 
 struct test_results {
-    test_status rollback = test_status::SKIP;
-    test_status replay   = test_status::SKIP;
+    test_status rollback  = test_status::SKIP;
+    test_status replay    = test_status::SKIP;
+    test_status conv_slot = test_status::SKIP;
 };
 
 // Run every test for an initialized model over both cache fills.
@@ -496,9 +710,11 @@ static test_results run_tests(const common_params & params, llama_model * model)
         LOG_INF("%s: testing with cache fill 0x%02x\n", __func__, fill);
         const test_status rb = test_rollback(params, model, fill);
         const test_status rp = test_multi_seq_split_replay(params, model, fill);
-        res.rollback = merge_status(res.rollback, rb);
-        res.replay   = merge_status(res.replay,   rp);
-        if (rb == test_status::FAIL || rp == test_status::FAIL) {
+        const test_status cs = test_conv_slots_and_overlong_rollback(params, model, fill);
+        res.rollback  = merge_status(res.rollback,  rb);
+        res.replay    = merge_status(res.replay,    rp);
+        res.conv_slot = merge_status(res.conv_slot, cs);
+        if (rb == test_status::FAIL || rp == test_status::FAIL || cs == test_status::FAIL) {
             break;
         }
     }
@@ -517,7 +733,7 @@ static test_results run_tests_for_model(const std::string & model_path, const st
     if (model == nullptr) {
         LOG_ERR("%s: failed to init model '%s'\n", __func__, model_path.c_str());
         // a model that cannot be loaded is a failure, not a skip
-        return { test_status::FAIL, test_status::FAIL };
+        return { test_status::FAIL, test_status::FAIL, test_status::FAIL };
     }
 
     if (!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model)) {
@@ -603,12 +819,12 @@ int main(int argc, char ** argv) {
         // silence everything but the table itself (LOG has verbosity LOG_LEVEL_OUTPUT = 0)
         common_log_set_verbosity_thold(0);
 
-        LOG("%-*s  %-8s  %s\n", (int) name_width, "Model", "rollback", "split replay");
+        LOG("%-*s  %-8s  %-12s  %s\n", (int) name_width, "Model", "rollback", "split replay", "conv/overlong");
         common_log_flush(common_log_main());
 
-        size_t n_pass[2] = { 0, 0 };
-        size_t n_skip[2] = { 0, 0 };
-        size_t n_fail[2] = { 0, 0 };
+        size_t n_pass[3] = { 0, 0, 0 };
+        size_t n_skip[3] = { 0, 0, 0 };
+        size_t n_fail[3] = { 0, 0, 0 };
         for (const auto & model_path : models) {
             const auto name = std::filesystem::path(model_path).filename().string();
 
@@ -618,12 +834,13 @@ int main(int argc, char ** argv) {
 
             // all status strings have the same raw length, so the columns line up;
             // pad the first status to the width of the "rollback" header + separator
-            LOG("  %s      %s", test_status_str(res.rollback), test_status_str(res.replay));
+            LOG("  %s      %s          %s",
+                test_status_str(res.rollback), test_status_str(res.replay), test_status_str(res.conv_slot));
             LOG("\n");
             common_log_flush(common_log_main());
 
-            const test_status all[2] = { res.rollback, res.replay };
-            for (int t = 0; t < 2; ++t) {
+            const test_status all[3] = { res.rollback, res.replay, res.conv_slot };
+            for (int t = 0; t < 3; ++t) {
                 switch (all[t]) {
                     case test_status::PASS: n_pass[t]++; break;
                     case test_status::FAIL: n_fail[t]++; break;
@@ -635,16 +852,18 @@ int main(int argc, char ** argv) {
         common_log_set_verbosity_thold(LOG_DEFAULT_LLAMA);
         common_log_flush(common_log_main());
 
-        LOG_INF("%s: rollback:     %zu passed, %zu skipped, %zu failed (of %zu)\n",
+        LOG_INF("%s: rollback:      %zu passed, %zu skipped, %zu failed (of %zu)\n",
                 __func__, n_pass[0], n_skip[0], n_fail[0], models.size());
-        LOG_INF("%s: split replay: %zu passed, %zu skipped, %zu failed (of %zu)\n",
+        LOG_INF("%s: split replay:  %zu passed, %zu skipped, %zu failed (of %zu)\n",
                 __func__, n_pass[1], n_skip[1], n_fail[1], models.size());
+        LOG_INF("%s: conv/overlong: %zu passed, %zu skipped, %zu failed (of %zu)\n",
+                __func__, n_pass[2], n_skip[2], n_fail[2], models.size());
 
-        return (n_fail[0] + n_fail[1]) == 0 ? 0 : 1;
+        return (n_fail[0] + n_fail[1] + n_fail[2]) == 0 ? 0 : 1;
     }
 
     // single-model mode
     const test_results res = run_tests_for_model(params.model.path, params);
 
-    return (res.rollback == test_status::FAIL || res.replay == test_status::FAIL) ? 1 : 0;
+    return (res.rollback == test_status::FAIL || res.replay == test_status::FAIL || res.conv_slot == test_status::FAIL) ? 1 : 0;
 }
