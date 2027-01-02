@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/blocks/attention_block.hpp"
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
@@ -1608,8 +1609,11 @@ std::vector<std::string> make_c5_vocab(uint32_t V) {
     return tok;
 }
 
-Status write_c5_toy_muse_gguf(const std::filesystem::path& path, uint32_t context_length = 256u) {
-    constexpr uint32_t H = 256u, FFN = 512u, n_hq = 4u, n_hkv = 2u, D = 64u, V = 256u, n_layers = 2u;
+Status write_c5_toy_muse_gguf(
+    const std::filesystem::path& path,
+    uint32_t context_length = 256u,
+    uint32_t n_layers = 2u) {
+    constexpr uint32_t H = 256u, FFN = 512u, n_hq = 4u, n_hkv = 2u, D = 64u, V = 256u;
     constexpr uint32_t Q_DIM = n_hq * D, K_DIM = n_hkv * D;
     uint32_t rng = 0xC5A10001u;
     std::vector<ToyC5Tensor> tensors;
@@ -1667,7 +1671,11 @@ Status write_c5_toy_muse_gguf(const std::filesystem::path& path, uint32_t contex
     kv.write_kv_f32("muse-glimmer.rope.freq_base_swa", 10000.0f);
     kv.write_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
     kv.write_kv_u32("muse-glimmer.attention.sliding_window", 64u);
-    kv.write_kv_bool_array("muse-glimmer.attention.sliding_window_pattern", {true, false});
+    std::vector<bool> swa_pat(n_layers, true);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        swa_pat[l] = (n_layers == 2u) ? (l == 0u) : ((l % 4u) != 3u);
+    }
+    kv.write_kv_bool_array("muse-glimmer.attention.sliding_window_pattern", swa_pat);
     kv.write_kv_f32("muse-glimmer.logit_scale", 1.0f);
     kv.write_kv_f32("muse-glimmer.final_logit_softcapping", 30.0f);
     kv.write_kv_u32("muse-glimmer.vocab_size", V);
@@ -2061,4 +2069,176 @@ TEST_CASE("M2 Audit C5 GPU E2E: Toy NemotronHMoeRunner with --elastic-kv downqua
     REQUIRE(ek_graph_logits.size() == ek_nograph_logits.size());
     CHECK(std::memcmp(ek_graph_logits.data(), ek_nograph_logits.data(),
                       ek_graph_logits.size() * sizeof(float)) == 0);
+}
+
+// ===========================================================================
+// Issue #32 GPU E2E Reproducer:
+//   -ub 512 (max_prefill_chunk=512) raised to 2048 on 32-layer MuseGlimmerRunner
+//   + LoRA ON + 2400-token prompt (> 2048)
+//   Proves:
+//     (1) runner->effective_max_prefill_chunk() == 2048 and ONE log_diag_info line emitted
+//     (2) Old 512-sized LoRA scratch (8c38a811b behavior) fails cleanly on 2400-token prompt
+//     (3) Fixed eff_prefill_chunk=2048 LoRA scratch succeeds with finite logits & real LoRA delta
+// ===========================================================================
+TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON + 2400-token prompt") {
+    const int dev_id = pick_gpu_device();
+    auto devs = query_hip_device_info();
+    REQUIRE(devs.ok());
+    valinor::core::GpuArch arch = valinor::core::GpuArch::Unknown;
+    uint64_t free_vram_b = 0u;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            arch        = d.arch;
+            free_vram_b = d.vram_free_bytes;
+            break;
+        }
+    }
+    if (free_vram_b < (14000ull << 20u)) {
+        MESSAGE("Skipping Issue #32 512->2048 raise GPU test: rank0 free VRAM < 14000 MiB");
+        return;
+    }
+
+    const auto dir = std::filesystem::temp_directory_path() / "valinor_gpu_issue32_lora_2048";
+    std::filesystem::create_directories(dir);
+    const auto model_path = dir / "toy_muse_32L_4096.gguf";
+    const auto lora_path  = dir / "toy_muse_32L_lora.gguf";
+    REQUIRE_MESSAGE(write_c5_toy_muse_gguf(model_path, 4096u, 32u).ok(), "failed writing 32L toy muse gguf");
+
+    constexpr uint32_t H = 256u, FFN = 512u, Q_DIM = 256u, R = 8u;
+    uint32_t rng = 0x32320001u;
+    SyntheticLoraSpec lsp{};
+    lsp.architecture = "muse-glimmer";
+    auto make_pair = [&](uint32_t layer, ProjectionKind kind, uint32_t in_dim, uint32_t out_dim) {
+        SyntheticLoraPairSpec p{};
+        p.layer   = layer;
+        p.kind    = kind;
+        p.in_dim  = in_dim;
+        p.out_dim = out_dim;
+        p.rank    = R;
+        p.dtype   = GgufQuantType::F16;
+        p.a_f32.resize(static_cast<size_t>(R) * in_dim);
+        p.b_f32.resize(static_cast<size_t>(out_dim) * R);
+        for (float& v : p.a_f32) v = rand_f32(rng, 0.25f);
+        for (float& v : p.b_f32) v = rand_f32(rng, 0.25f);
+        return p;
+    };
+    lsp.pairs.push_back(make_pair(0u, ProjectionKind::AttnQ, H, Q_DIM));
+    lsp.pairs.push_back(make_pair(0u, ProjectionKind::FfnDown, FFN, H));
+    REQUIRE_MESSAGE(write_synthetic_lora_gguf(lora_path, lsp, nullptr).ok(), "failed writing toy LoRA gguf");
+
+    LoraHook lora_hook;
+    REQUIRE_MESSAGE(lora_hook.registry().load_from_gguf(lora_path, "issue32", 1.0f, nullptr, "muse-glimmer").ok(),
+                    "failed loading toy LoRA gguf");
+
+    auto runner = make_muse_glimmer_runner();
+    CHECK(runner->effective_max_prefill_chunk() == 0u);
+
+    EngineLoadConfig cfg{};
+    cfg.model_path          = model_path;
+    cfg.world               = WorldConfig::single_gpu(dev_id, arch);
+    cfg.max_ctx             = 4096u;
+    cfg.max_prefill_chunk   = 512u; // -ub 512
+    cfg.max_parallel_slots  = 1u;
+    cfg.overflow_ffn_layers = 1u;   // dense_host_stream=true => 14000 MiB threshold (matches 16 GiB+ cards)
+    cfg.kv_k_dtype          = KvDtype::F16;
+    cfg.kv_v_dtype          = KvDtype::F16;
+    cfg.enable_graphs       = true;
+    cfg.capture_full_logits = true;
+    cfg.lora_hook           = &lora_hook;
+
+    valinor::core::ScopedDiagnosticCapture cap;
+    REQUIRE_MESSAGE(runner->load(cfg).ok(), "32L MuseGlimmerRunner::load failed");
+    CHECK(runner->effective_max_prefill_chunk() == 2048u);
+    {
+        uint32_t raise_logs = 0u;
+        for (size_t i = 0u; i < cap.count(); ++i) {
+            if (cap.records()[i].component == "engine" &&
+                cap.records()[i].subsystem == "prefill" &&
+                cap.lines()[i].find("512") != std::string::npos &&
+                cap.lines()[i].find("2048") != std::string::npos) {
+                ++raise_logs;
+            }
+        }
+        CHECK(raise_logs == 1u);
+    }
+
+    const auto shard_plan = runner->build_lora_tp_shard_plan();
+    const std::array<int, 1> rank_devs = {dev_id};
+
+    // Prompt > 2048 tokens (2400 tokens => first prefill chunk is T=2048!)
+    std::vector<int32_t> prompt(2400u);
+    for (uint32_t i = 0u; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>(2u + ((i * 29u + 7u) % 250u));
+    }
+
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+
+    // 1. Prove old 8c38a811b sizing (max_T = cfg.max_prefill_chunk = 512) fails cleanly on 2400-token prompt!
+    {
+        REQUIRE_MESSAGE(lora_hook.init_gpu_ranks(rank_devs, cfg.max_prefill_chunk, 0u, &shard_plan).ok(),
+                        "init_gpu_ranks(512) failed");
+        REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+        ForwardRequest pre{};
+        pre.seq_id           = 0u;
+        pre.tokens           = prompt;
+        pre.sampling         = greedy;
+        pre.use_prefix_cache = false;
+        auto pr_old = runner->prefill(pre);
+        CHECK_MESSAGE(!pr_old.ok(), "Expected old max_T=512 LoRA scratch to fail on 2400-token prompt when chunk raised to 2048");
+        runner->free_seq(0u);
+        runner->clear_kv();
+    }
+
+    // 2. Fixed sizing: eff_prefill_chunk = max(cfg.max_prefill_chunk, runner->effective_max_prefill_chunk()) == 2048
+    const uint32_t eff_prefill_chunk = std::max<uint32_t>(cfg.max_prefill_chunk, runner->effective_max_prefill_chunk());
+    const uint32_t max_lora_T        = std::max<uint32_t>(eff_prefill_chunk, std::max<uint32_t>(cfg.max_parallel_slots, 32u));
+    REQUIRE(max_lora_T == 2048u);
+    REQUIRE_MESSAGE(lora_hook.init_gpu_ranks(rank_devs, max_lora_T, 0u, &shard_plan).ok(),
+                    "init_gpu_ranks(2048) failed");
+
+    // 2a. LoRA active on 2400-token prompt + 4 decode steps
+    REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+    ForwardRequest pre{};
+    pre.seq_id           = 0u;
+    pre.tokens           = prompt;
+    pre.sampling         = greedy;
+    pre.use_prefix_cache = false;
+    auto pr_lora = runner->prefill(pre);
+    REQUIRE_MESSAGE(pr_lora.ok(), pr_lora.status().to_string());
+    int32_t next_tok = pr_lora.value().sampled_token;
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        ForwardRequest dec{};
+        dec.seq_id           = 0u;
+        dec.tokens           = std::span<const int32_t>(&next_tok, 1u);
+        dec.sampling         = greedy;
+        dec.use_prefix_cache = false;
+        auto dr = runner->decode_step(dec);
+        REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
+        next_tok = dr.value().sampled_token;
+    }
+    auto logits_lora = runner->get_last_logits_f32();
+    REQUIRE_MESSAGE(logits_lora.ok(), logits_lora.status().to_string());
+
+    // 2b. LoRA disabled baseline on same 2400-token prompt proves LoRA actually took effect on chunk T=2048!
+    runner->free_seq(0u);
+    runner->clear_kv();
+    REQUIRE(lora_hook.set_active_adapters_for_request({}).ok());
+    auto pr_base = runner->prefill(pre);
+    REQUIRE_MESSAGE(pr_base.ok(), pr_base.status().to_string());
+    auto logits_base_pre = runner->get_last_logits_f32();
+    REQUIRE_MESSAGE(logits_base_pre.ok(), logits_base_pre.status().to_string());
+
+    // Re-run prefill only with LoRA ON to compare directly against prefill-only base logits
+    runner->free_seq(0u);
+    runner->clear_kv();
+    REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+    auto pr_lora2 = runner->prefill(pre);
+    REQUIRE_MESSAGE(pr_lora2.ok(), pr_lora2.status().to_string());
+    auto logits_lora_pre = runner->get_last_logits_f32();
+    REQUIRE_MESSAGE(logits_lora_pre.ok(), logits_lora_pre.status().to_string());
+
+    const float diff = max_abs_diff_f32(logits_base_pre.value(), logits_lora_pre.value());
+    CHECK(std::isfinite(diff));
+    CHECK_MESSAGE(diff > 1e-4f, "Expected nonzero LoRA delta across 2400-token prefill (max_abs_diff=" << diff << ")");
 }

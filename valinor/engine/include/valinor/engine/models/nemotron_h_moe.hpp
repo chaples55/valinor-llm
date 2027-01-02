@@ -251,6 +251,9 @@ public:
     [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept override { return roofline_profiler_.peak_gddr_gbps(); }
     void set_peak_gddr_bandwidth_gbps(double gbps) noexcept override { roofline_profiler_.set_peak_gddr_gbps(gbps); }
     [[nodiscard]] uint32_t max_parallel_slots() const noexcept override { return max_parallel_slots_; }
+    [[nodiscard]] uint32_t effective_max_prefill_chunk() const noexcept override {
+        return loaded_ ? max_batch_ : 0u;
+    }
 
     // Speculative decoding, XGrammar & DynamicPool integration
     void set_drafter(IDrafter* drafter) noexcept override {

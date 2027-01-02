@@ -158,6 +158,9 @@ public:
     [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept override { return roofline_profiler_.peak_gddr_gbps(); }
     void set_peak_gddr_bandwidth_gbps(double gbps) noexcept override { roofline_profiler_.set_peak_gddr_gbps(gbps); }
     [[nodiscard]] uint32_t max_parallel_slots() const noexcept override { return max_parallel_slots_; }
+    [[nodiscard]] uint32_t effective_max_prefill_chunk() const noexcept override {
+        return loaded_ ? max_batch_tokens_ : 0u;
+    }
     [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
@@ -782,6 +785,32 @@ private:
     uint32_t                                    grammar_mask_words_   = 0u;
 #endif
 };
+
+// Pure Zone 1 decision matching MuseGlimmerRunner / StandardDenseRunner::load() 512 -> 2048 raise.
+struct DensePrefillChunkDecisionInput {
+    uint32_t requested_prefill_chunk = 512u;
+    uint32_t max_parallel_slots      = 1u;
+    uint32_t n_layers                = 0u;
+    uint32_t world_size              = 1u;
+    bool     same_gpu_virtual        = false;
+    bool     dense_host_stream       = false;
+    uint64_t rank0_free_vram_bytes   = 0u;
+};
+
+struct DensePrefillChunkDecision {
+    uint32_t    effective_max_prefill_chunk = 512u;
+    uint64_t    vram_threshold_bytes        = 0u;
+    bool        raised_512_to_2048          = false;
+    const char* reason                      = "requested";
+};
+
+[[nodiscard]] DensePrefillChunkDecision resolve_dense_effective_prefill_chunk(
+    const DensePrefillChunkDecisionInput& in) noexcept;
+
+// Emits ONE structured log_diag_info line when resolve_dense_effective_prefill_chunk() raised 512 -> 2048.
+void log_dense_prefill_chunk_raise(
+    const DensePrefillChunkDecisionInput& in,
+    const DensePrefillChunkDecision& decision);
 
 // Pure Zone 1 helper building per-rank LoRA TP shard plan for dense models (MuseGlimmer / StandardDense).
 struct DenseRankShardGeometry {

@@ -923,31 +923,30 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     const uint32_t eff_overflow_ffn = std::min<uint32_t>(cfg.overflow_ffn_layers, sp.n_layers);
     const auto overflow_mask        = runtime::select_overflow_ffn_layers(sp.n_layers, eff_overflow_ffn);
 
-    max_batch_tokens_    = std::max<uint32_t>(16u, cfg.max_prefill_chunk);
-    if (cfg.max_prefill_chunk == 512u && sp.n_layers >= 32u && !cfg.world.same_gpu_virtual) {
-        bool bump_to_2048 = (world_size >= 2u);
-        if (!bump_to_2048) {
-            auto dg0 = runtime::HipDeviceGuard::make(cfg.world.ranks[0].device_id);
-            if (dg0.ok()) {
-                size_t free_b = 0u, total_b = 0u;
-                const uint64_t min_free_b = (eff_overflow_ffn > 0u || cfg.host_embed)
-                                                ? (14000ull << 20u)
-                                                : (17500ull << 20u);
-                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
-                    free_b >= min_free_b) {
-                    bump_to_2048 = true;
-                }
+    DensePrefillChunkDecisionInput chunk_in{};
+    chunk_in.requested_prefill_chunk = cfg.max_prefill_chunk;
+    chunk_in.max_parallel_slots      = cfg.max_parallel_slots;
+    chunk_in.n_layers                = sp.n_layers;
+    chunk_in.world_size              = world_size;
+    chunk_in.same_gpu_virtual        = cfg.world.same_gpu_virtual;
+    chunk_in.dense_host_stream       = (eff_overflow_ffn > 0u || cfg.host_embed);
+    if (cfg.max_prefill_chunk == 512u && sp.n_layers >= 32u &&
+        !cfg.world.same_gpu_virtual && world_size < 2u) {
+        auto dg0 = runtime::HipDeviceGuard::make(cfg.world.ranks[0].device_id);
+        if (dg0.ok()) {
+            size_t free_b = 0u, total_b = 0u;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                chunk_in.rank0_free_vram_bytes = static_cast<uint64_t>(free_b);
             }
         }
-        if (bump_to_2048) {
-            // 2048 = 16 * 128: exact divisor of 2k/8k/16k/32k prefills (0 tail chunks!), cuts
-            // repeated weight passes by 33%, and pairs with 8-wide L2 block swizzling for 16x L2 weight reuse!
-            max_batch_tokens_ = 2048u;
-        }
     }
+    const auto chunk_dec = resolve_dense_effective_prefill_chunk(chunk_in);
+    // 2048 = 16 * 128: exact divisor of 2k/8k/16k/32k prefills (0 tail chunks!), cuts
+    // repeated weight passes by 33%, and pairs with 8-wide L2 block swizzling for 16x L2 weight reuse!
+    log_dense_prefill_chunk_raise(chunk_in, chunk_dec);
     max_parallel_slots_  = std::clamp<uint32_t>(cfg.max_parallel_slots, 1u, runtime::kMaxParallelSlots);
     max_lm_tokens_       = std::max<uint32_t>(16u, max_parallel_slots_);
-    max_batch_tokens_    = std::max<uint32_t>(max_batch_tokens_, max_lm_tokens_);
+    max_batch_tokens_    = chunk_dec.effective_max_prefill_chunk;
     max_full_blocks_seq_ = (sp.max_ctx + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize + 4u;
     grammar_mask_words_  = (sp.vocab_size + 31u) / 32u;
 
@@ -10088,6 +10087,52 @@ const kernels::WeightTensor& MuseGlimmerRunner::shared_lm_head(uint32_t rank) co
 
 const kernels::WeightTensor& MuseGlimmerRunner::shared_token_embd(uint32_t rank) const noexcept {
     return ranks_.at(rank).W_embd;
+}
+
+DensePrefillChunkDecision resolve_dense_effective_prefill_chunk(
+    const DensePrefillChunkDecisionInput& in) noexcept {
+    DensePrefillChunkDecision out{};
+    const uint32_t slots = std::clamp<uint32_t>(in.max_parallel_slots, 1u, runtime::kMaxParallelSlots);
+    const uint32_t min_lm = std::max<uint32_t>(16u, slots);
+    uint32_t eff = std::max<uint32_t>(16u, in.requested_prefill_chunk);
+
+    if (in.requested_prefill_chunk == 512u && in.n_layers >= 32u && !in.same_gpu_virtual) {
+        const uint64_t threshold = in.dense_host_stream ? (14000ull << 20u) : (17500ull << 20u);
+        out.vram_threshold_bytes = threshold;
+        if (in.world_size >= 2u) {
+            eff                    = 2048u;
+            out.raised_512_to_2048 = true;
+            out.reason             = "multi_gpu_tp";
+        } else if (in.rank0_free_vram_bytes >= threshold) {
+            eff                    = 2048u;
+            out.raised_512_to_2048 = true;
+            out.reason             = "sufficient_free_vram";
+        }
+    }
+    out.effective_max_prefill_chunk = std::max<uint32_t>(eff, min_lm);
+    return out;
+}
+
+void log_dense_prefill_chunk_raise(
+    const DensePrefillChunkDecisionInput& in,
+    const DensePrefillChunkDecision& decision) {
+    if (!decision.raised_512_to_2048) {
+        return;
+    }
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+    (void)core::log_diag_info(
+        "engine",
+        "prefill",
+        "Raised dense prefill chunk from 512 to 2048 tokens for L2 weight reuse",
+        "requested=" + std::to_string(in.requested_prefill_chunk) +
+            " effective=" + std::to_string(decision.effective_max_prefill_chunk) +
+            " reason=" + std::string(decision.reason) +
+            " world_size=" + std::to_string(in.world_size) +
+            " n_layers=" + std::to_string(in.n_layers) +
+            " dense_host_stream=" + std::string(in.dense_host_stream ? "true" : "false") +
+            " rank0_free_mib=" + std::to_string(in.rank0_free_vram_bytes / kMiB) +
+            " min_free_mib=" + std::to_string(decision.vram_threshold_bytes / kMiB),
+        "Pass an explicit non-512 --ubatch-size (e.g. -ub 256 or -ub 1024) to pin a smaller prefill chunk.");
 }
 
 LoraTpShardPlan build_dense_lora_tp_shard_plan(

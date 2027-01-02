@@ -571,6 +571,10 @@ public:
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
     [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
     [[nodiscard]] virtual uint32_t         world_size() const noexcept { return 1u; }
+    // Effective max prefill chunk / batch tokens actually allocated and executed by the
+    // runner after load() (e.g., 2048 when a dense runner raises requested 512 -> 2048).
+    // Returns 0 when not loaded or when caller should use EngineLoadConfig::max_prefill_chunk.
+    [[nodiscard]] virtual uint32_t         effective_max_prefill_chunk() const noexcept { return 0u; }
 };
 
 // ---------------------------------------------------------------------------

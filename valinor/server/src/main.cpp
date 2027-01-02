@@ -10,7 +10,6 @@
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/model_runner.hpp"
-#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/nemotron_h_moe.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
@@ -1218,7 +1217,7 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
         inp.overrides.mmproj_bytes = std::filesystem::file_size(opts.mmproj_path, ec);
     }
     if (!opts.lora_specs.empty()) {
-        const uint32_t est_ub =
+        const uint32_t raw_ub =
             (opts.n_ubatch.has_value() && *opts.n_ubatch > 0u)
                 ? *opts.n_ubatch
                 : ((inp.overrides.n_ubatch.has_value() && *inp.overrides.n_ubatch > 0)
@@ -1226,6 +1225,30 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
                        : ((inp.overrides.n_batch.has_value() && *inp.overrides.n_batch > 0)
                               ? static_cast<uint32_t>(*inp.overrides.n_batch)
                               : 2048u));
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        uint32_t n_eligible_gpus = 0u;
+        uint64_t max_r0_free_b   = 0u;
+        for (const auto& g : inp.hw.gpus) {
+            if (g.is_discrete || g.is_unified) {
+                ++n_eligible_gpus;
+                max_r0_free_b = std::max<uint64_t>(max_r0_free_b, g.vram_free_mib * kMiB);
+            }
+        }
+        server::ServerPreLoadPrefillEstimateInput est_in{};
+        est_in.architecture                 = inp.model.architecture;
+        est_in.configured_max_prefill_chunk = raw_ub;
+        est_in.max_parallel_slots           = opts.parallel_slots.value_or(1u);
+        est_in.n_layers                     = inp.model.block_count;
+        est_in.world_size                   = std::max<uint32_t>(1u, opts.tp_world_size.value_or(n_eligible_gpus));
+        est_in.same_gpu_virtual             = (opts.tp_same_gpu >= 2u);
+        est_in.dense_host_stream            =
+            opts.dense_host_stream.value_or(
+                opts.host_embed.value_or(false) ||
+                (opts.overflow_ffn_layers.value_or(0u) > 0u) ||
+                ((est_in.world_size == 1u) && (inp.model.dense_bytes + 2048ull * kMiB > max_r0_free_b)));
+        est_in.rank0_free_vram_bytes        = max_r0_free_b;
+        const uint32_t est_ub = server::compute_server_lora_max_batch_tokens(
+            server::predict_server_effective_prefill_chunk(est_in), 0u, est_in.max_parallel_slots);
         inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(opts.lora_specs, est_ub);
     }
     inp.overrides.ignore_busy_gpus = inp.overrides.ignore_busy_gpus || opts.ignore_busy_gpus;
@@ -1659,7 +1682,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 inp.overrides.mmproj_bytes = std::filesystem::file_size(mmproj_path, ec);
             }
             if (!base_opts.lora_specs.empty()) {
-                const uint32_t est_ub =
+                const uint32_t raw_ub =
                     (base_opts.n_ubatch.has_value() && *base_opts.n_ubatch > 0u)
                         ? *base_opts.n_ubatch
                         : ((inp.overrides.n_ubatch.has_value() && *inp.overrides.n_ubatch > 0)
@@ -1667,6 +1690,31 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                                : ((inp.overrides.n_batch.has_value() && *inp.overrides.n_batch > 0)
                                       ? static_cast<uint32_t>(*inp.overrides.n_batch)
                                       : 2048u));
+                constexpr uint64_t kMiB = 1024ull * 1024ull;
+                uint32_t n_eligible_gpus = 0u;
+                uint64_t max_r0_free_b   = 0u;
+                for (const auto& g : inp.hw.gpus) {
+                    if (g.is_discrete || g.is_unified) {
+                        ++n_eligible_gpus;
+                        max_r0_free_b = std::max<uint64_t>(max_r0_free_b, g.vram_free_mib * kMiB);
+                    }
+                }
+                server::ServerPreLoadPrefillEstimateInput est_in{};
+                est_in.architecture                 = inp.model.architecture;
+                est_in.configured_max_prefill_chunk = raw_ub;
+                est_in.max_parallel_slots           = spec.parallel.value_or(base_opts.parallel_slots.value_or(1u));
+                est_in.n_layers                     = inp.model.block_count;
+                est_in.world_size                   =
+                    std::max<uint32_t>(1u, spec.tp.value_or(base_opts.tp_world_size.value_or(n_eligible_gpus)));
+                est_in.same_gpu_virtual             = (base_opts.tp_same_gpu >= 2u);
+                est_in.dense_host_stream            =
+                    base_opts.dense_host_stream.value_or(
+                        base_opts.host_embed.value_or(false) ||
+                        (base_opts.overflow_ffn_layers.value_or(0u) > 0u) ||
+                        ((est_in.world_size == 1u) && (inp.model.dense_bytes + 2048ull * kMiB > max_r0_free_b)));
+                est_in.rank0_free_vram_bytes        = max_r0_free_b;
+                const uint32_t est_ub = server::compute_server_lora_max_batch_tokens(
+                    server::predict_server_effective_prefill_chunk(est_in), 0u, est_in.max_parallel_slots);
                 inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(base_opts.lora_specs, est_ub);
             }
             const auto plan = core::plan_autopilot(inp);
@@ -1845,6 +1893,35 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         ekin.max_ctx               = resolved_ctx;
         ekin.max_prefill_chunk     = resolved_ubatch;
         ekin.max_parallel_slots    = resolved_parallel;
+        if (model_summary_res.ok()) {
+            const auto& ms = model_summary_res.value();
+            const uint32_t est_ws = std::max<uint32_t>(
+                1u,
+                (resolved_tp > 0u)
+                    ? resolved_tp
+                    : (active_plan.has_value() ? static_cast<uint32_t>(std::max(1, active_plan->world_size)) : 1u));
+            uint64_t r0_free_b = 0u;
+            if (active_plan.has_value() && !active_plan->ranks.empty()) {
+                r0_free_b = active_plan->ranks[0].vram_free_mib * (1024ull * 1024ull);
+            } else {
+                for (const auto& d : devs.value()) {
+                    if (d.device_id == device_id) {
+                        r0_free_b = d.vram_free_bytes;
+                        break;
+                    }
+                }
+            }
+            server::ServerPreLoadPrefillEstimateInput ek_est{};
+            ek_est.architecture                 = ms.architecture;
+            ek_est.configured_max_prefill_chunk = resolved_ubatch;
+            ek_est.max_parallel_slots           = resolved_parallel;
+            ek_est.n_layers                     = ms.block_count;
+            ek_est.world_size                   = est_ws;
+            ek_est.same_gpu_virtual             = (base_opts.tp_same_gpu >= 2u);
+            ek_est.dense_host_stream            = (resolved_overflow_ffn > 0u || resolved_host_embed);
+            ek_est.rank0_free_vram_bytes        = r0_free_b;
+            ekin.max_prefill_chunk              = server::predict_server_effective_prefill_chunk(ek_est);
+        }
         if (active_plan.has_value() && !resolved_kv_host_sparse && model_summary_res.ok()) {
             const auto& ms = model_summary_res.value();
             const uint32_t ws = std::max<uint32_t>(
@@ -2212,24 +2289,74 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     }
                 }
                 const uint32_t kBs = engine::kernels::kKvBlockSize;
+                uint64_t r0_free_b = (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].vram_free_bytes > 0u)
+                                         ? lcfg.world.ranks[0].vram_free_bytes
+                                         : 0u;
+                if (r0_free_b == 0u) {
+                    for (const auto& d : devs.value()) {
+                        if (d.device_id == rank0_device_id) {
+                            r0_free_b = d.vram_free_bytes;
+                            break;
+                        }
+                    }
+                }
+                if (r0_free_b == 0u) {
+                    r0_free_b = r0_cap_bytes;
+                }
+                server::ServerPreLoadPrefillEstimateInput pre_vis_in{};
+                pre_vis_in.architecture                 = ms.architecture;
+                pre_vis_in.configured_max_prefill_chunk = lcfg.max_prefill_chunk;
+                pre_vis_in.max_parallel_slots           = lcfg.max_parallel_slots;
+                pre_vis_in.n_layers                     = ms.block_count;
+                pre_vis_in.world_size                   = ws;
+                pre_vis_in.same_gpu_virtual             = lcfg.world.same_gpu_virtual;
+                pre_vis_in.dense_host_stream            = (lcfg.overflow_ffn_layers > 0u || lcfg.host_embed);
+                pre_vis_in.rank0_free_vram_bytes        = r0_free_b;
+                const uint32_t pre_vis_eff_chunk = server::predict_server_effective_prefill_chunk(pre_vis_in);
+
                 const uint64_t full_blks =
                     static_cast<uint64_t>((lcfg.max_ctx + kBs - 1u) / kBs) * std::max<uint32_t>(1u, lcfg.max_parallel_slots);
-                const uint64_t swa_toks = (ms.sliding_window > 0u)
-                                              ? (std::min<uint32_t>(lcfg.max_ctx, ms.sliding_window) + lcfg.max_prefill_chunk + kBs)
-                                              : 0u;
+                const uint64_t swa_toks =
+                    server::estimate_pre_vision_swa_window_tokens(lcfg.max_ctx, ms.sliding_window, pre_vis_eff_chunk);
                 const uint64_t swa_blks =
                     static_cast<uint64_t>((swa_toks + kBs - 1u) / kBs) * std::max<uint32_t>(1u, lcfg.max_parallel_slots);
                 kv_est_b = (static_cast<uint64_t>(n_full) * full_blks +
                             static_cast<uint64_t>(n_swa) * swa_blks) * blk_b + 64ull * kMiB;
+            }
+            uint32_t lora_est_chunk = lcfg.max_prefill_chunk;
+            {
+                uint64_t r0_free_b = (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].vram_free_bytes > 0u)
+                                         ? lcfg.world.ranks[0].vram_free_bytes
+                                         : 0u;
+                if (r0_free_b == 0u) {
+                    for (const auto& d : devs.value()) {
+                        if (d.device_id == rank0_device_id) {
+                            r0_free_b = d.vram_free_bytes;
+                            break;
+                        }
+                    }
+                }
+                if (r0_free_b == 0u) {
+                    r0_free_b = r0_cap_bytes;
+                }
+                server::ServerPreLoadPrefillEstimateInput lora_pre_in{};
+                lora_pre_in.architecture                 = ms.architecture;
+                lora_pre_in.configured_max_prefill_chunk = lcfg.max_prefill_chunk;
+                lora_pre_in.max_parallel_slots           = lcfg.max_parallel_slots;
+                lora_pre_in.n_layers                     = ms.block_count;
+                lora_pre_in.world_size                   = std::max<uint32_t>(1u, lcfg.world.world_size);
+                lora_pre_in.same_gpu_virtual             = lcfg.world.same_gpu_virtual;
+                lora_pre_in.dense_host_stream            = (lcfg.overflow_ffn_layers > 0u || lcfg.host_embed);
+                lora_pre_in.rank0_free_vram_bytes        = r0_free_b;
+                lora_est_chunk = server::predict_server_effective_prefill_chunk(lora_pre_in);
             }
             const uint64_t lora_vram_b =
                 base_opts.lora_specs.empty()
                     ? 0u
                     : compute_lora_vram_bytes_for_autopilot(
                           base_opts.lora_specs,
-                          std::max<uint32_t>(
-                              lcfg.max_prefill_chunk,
-                              std::max<uint32_t>(lcfg.max_parallel_slots, 32u)));
+                          server::compute_server_lora_max_batch_tokens(
+                              lora_est_chunk, 0u, lcfg.max_parallel_slots));
             const uint64_t scratch_est_b = 512ull * kMiB;
             r0_pre_vision_bytes = rank0_static_b + kv_est_b + scratch_est_b + lora_vram_b + existing_r0_dyn;
         }
@@ -2306,9 +2433,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         } else {
             rank_devs.push_back(rank0_device_id);
         }
-        const uint32_t max_lora_T = std::max<uint32_t>(
-            lcfg.max_prefill_chunk,
-            std::max<uint32_t>(lcfg.max_parallel_slots, 32u));
+        const uint32_t eff_prefill_chunk = server::resolve_server_effective_prefill_chunk(
+            lcfg.max_prefill_chunk, runner->effective_max_prefill_chunk());
+        const uint32_t max_lora_T = server::compute_server_lora_max_batch_tokens(
+            eff_prefill_chunk, 0u, lcfg.max_parallel_slots);
         const auto shard_plan = runner->build_lora_tp_shard_plan();
         const engine::LoraTpShardPlan* plan_ptr =
             (!shard_plan.empty() && shard_plan.world_size() == static_cast<uint32_t>(rank_devs.size()))

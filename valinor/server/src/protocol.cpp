@@ -3,6 +3,8 @@
 #include "valinor/core/diagnostics.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/models/standard_dense.hpp"
 #include "valinor/engine/vision/image_preprocess.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 
@@ -1853,6 +1855,52 @@ core::Result<ElasticKvBudgetPlan> plan_server_elastic_kv_under_budget(
     out.resolved_kv_v       = in.kv_v_dtype;
     out.elastic_kv_bytes    = baseline_kv_bytes;
     return out;
+}
+
+uint32_t resolve_server_effective_prefill_chunk(
+    uint32_t configured_max_prefill_chunk,
+    uint32_t runner_effective_max_prefill_chunk) noexcept {
+    return std::max<uint32_t>(configured_max_prefill_chunk, runner_effective_max_prefill_chunk);
+}
+
+uint32_t compute_server_lora_max_batch_tokens(
+    uint32_t configured_max_prefill_chunk,
+    uint32_t runner_effective_max_prefill_chunk,
+    uint32_t max_parallel_slots) noexcept {
+    const uint32_t eff_chunk = resolve_server_effective_prefill_chunk(
+        configured_max_prefill_chunk, runner_effective_max_prefill_chunk);
+    return std::max<uint32_t>(eff_chunk, std::max<uint32_t>(max_parallel_slots, 32u));
+}
+
+uint32_t predict_server_effective_prefill_chunk(
+    const ServerPreLoadPrefillEstimateInput& in) noexcept {
+    if (in.architecture == "muse-glimmer" ||
+        engine::models::is_standard_dense_architecture(in.architecture)) {
+        engine::models::DensePrefillChunkDecisionInput din{};
+        din.requested_prefill_chunk = in.configured_max_prefill_chunk;
+        din.max_parallel_slots      = in.max_parallel_slots;
+        din.n_layers                = in.n_layers;
+        din.world_size              = std::max<uint32_t>(1u, in.world_size);
+        din.same_gpu_virtual        = in.same_gpu_virtual;
+        din.dense_host_stream       = in.dense_host_stream;
+        din.rank0_free_vram_bytes   = in.rank0_free_vram_bytes;
+        return engine::models::resolve_dense_effective_prefill_chunk(din).effective_max_prefill_chunk;
+    }
+    const uint32_t slots  = std::clamp<uint32_t>(in.max_parallel_slots, 1u, engine::runtime::kMaxParallelSlots);
+    const uint32_t min_lm = std::max<uint32_t>(16u, slots);
+    return std::max<uint32_t>(in.configured_max_prefill_chunk, min_lm);
+}
+
+uint64_t estimate_pre_vision_swa_window_tokens(
+    uint32_t max_ctx,
+    uint32_t sliding_window,
+    uint32_t effective_prefill_chunk) noexcept {
+    if (sliding_window == 0u) {
+        return 0u;
+    }
+    return static_cast<uint64_t>(std::min<uint32_t>(max_ctx, sliding_window)) +
+           static_cast<uint64_t>(effective_prefill_chunk) +
+           static_cast<uint64_t>(engine::kernels::kKvBlockSize);
 }
 
 core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {

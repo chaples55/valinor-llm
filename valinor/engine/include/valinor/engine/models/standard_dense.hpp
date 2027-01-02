@@ -78,6 +78,10 @@ public:
 
     StandardDenseRunner(const StandardDenseRunner&) = delete;
     StandardDenseRunner& operator=(const StandardDenseRunner&) = delete;
+
+    [[nodiscard]] uint32_t effective_max_prefill_chunk() const noexcept override {
+        return MuseGlimmerRunner::effective_max_prefill_chunk();
+    }
 };
 
 } // namespace valinor::engine::models

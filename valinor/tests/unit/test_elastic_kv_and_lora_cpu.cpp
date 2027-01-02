@@ -17,6 +17,7 @@
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/models/nemotron_h_moe.hpp"
+#include "valinor/engine/models/standard_dense.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/protocol.hpp"
@@ -3936,4 +3937,223 @@ TEST_CASE("M2 Audit C5: End-to-end Zone 1 Elastic KV pressure -> migration -> Ra
     REQUIRE(mgr.migrate_full_block_to_far(cached_blk, far_blk.value()).ok());
     CHECK_FALSE(mgr.is_block_cached(cached_blk));
     REQUIRE(mgr.free_seq(2u).ok());
+}
+
+TEST_CASE("Issue #32: Effective max prefill chunk, 512->2048 raise log, LoRA scratch & pre-vision estimates") {
+    using valinor::engine::models::DensePrefillChunkDecisionInput;
+    using valinor::engine::models::MuseGlimmerRunner;
+    using valinor::engine::models::NemotronHMoeRunner;
+    using valinor::engine::models::StandardDenseRunner;
+    using valinor::engine::models::log_dense_prefill_chunk_raise;
+    using valinor::engine::models::resolve_dense_effective_prefill_chunk;
+    using valinor::server::ServerPreLoadPrefillEstimateInput;
+    using valinor::server::compute_server_lora_max_batch_tokens;
+    using valinor::server::estimate_pre_vision_swa_window_tokens;
+    using valinor::server::predict_server_effective_prefill_chunk;
+    using valinor::server::resolve_server_effective_prefill_chunk;
+
+    SUBCASE("1. All concrete runners expose effective_max_prefill_chunk() (0 before load())") {
+        auto muse_r = make_muse_glimmer_runner();
+        auto std_r  = make_standard_dense_runner();
+        auto nem_r  = make_nemotron_h_moe_runner();
+        CHECK(muse_r->effective_max_prefill_chunk() == 0u);
+        CHECK(std_r->effective_max_prefill_chunk() == 0u);
+        CHECK(nem_r->effective_max_prefill_chunk() == 0u);
+        StandardDenseRunner direct_std;
+        NemotronHMoeRunner  direct_nem;
+        MuseGlimmerRunner   direct_muse;
+        CHECK(direct_std.effective_max_prefill_chunk() == 0u);
+        CHECK(direct_nem.effective_max_prefill_chunk() == 0u);
+        CHECK(direct_muse.effective_max_prefill_chunk() == 0u);
+    }
+
+    SUBCASE("2. Dense 512 -> 2048 raise decision matrix & single structured log_diag_info emission") {
+        // 16 GiB discrete card with DENSE_HOST_STREAM (e.g. RX 7600 XT / RX 9070 XT) + -ub 512 + 40-layer Muse
+        DensePrefillChunkDecisionInput rx16{};
+        rx16.requested_prefill_chunk = 512u;
+        rx16.max_parallel_slots      = 1u;
+        rx16.n_layers                = 40u;
+        rx16.world_size              = 1u;
+        rx16.same_gpu_virtual        = false;
+        rx16.dense_host_stream       = true;
+        rx16.rank0_free_vram_bytes   = 15000ull << 20u;
+
+        const auto dec_rx16 = resolve_dense_effective_prefill_chunk(rx16);
+        CHECK(dec_rx16.raised_512_to_2048);
+        CHECK(dec_rx16.effective_max_prefill_chunk == 2048u);
+        CHECK(std::string_view(dec_rx16.reason) == "sufficient_free_vram");
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            log_dense_prefill_chunk_raise(rx16, dec_rx16);
+            REQUIRE(cap.count() == 1u);
+            CHECK(cap.records()[0].level == valinor::core::LogLevel::Info);
+            CHECK(cap.records()[0].component == "engine");
+            CHECK(cap.records()[0].subsystem == "prefill");
+            CHECK(cap.lines()[0].find("512") != std::string::npos);
+            CHECK(cap.lines()[0].find("2048") != std::string::npos);
+            CHECK(cap.lines()[0].find("sufficient_free_vram") != std::string::npos);
+        }
+
+        // ALL_VRAM >= 17500 MiB raises; 15000 MiB without dense_host_stream stays 512 (no log!)
+        DensePrefillChunkDecisionInput rx16_allvram = rx16;
+        rx16_allvram.dense_host_stream = false;
+        const auto dec_no_raise = resolve_dense_effective_prefill_chunk(rx16_allvram);
+        CHECK_FALSE(dec_no_raise.raised_512_to_2048);
+        CHECK(dec_no_raise.effective_max_prefill_chunk == 512u);
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            log_dense_prefill_chunk_raise(rx16_allvram, dec_no_raise);
+            CHECK(cap.count() == 0u);
+        }
+
+        DensePrefillChunkDecisionInput rx20_allvram = rx16_allvram;
+        rx20_allvram.rank0_free_vram_bytes = 19000ull << 20u;
+        const auto dec_rx20 = resolve_dense_effective_prefill_chunk(rx20_allvram);
+        CHECK(dec_rx20.raised_512_to_2048);
+        CHECK(dec_rx20.effective_max_prefill_chunk == 2048u);
+
+        // Multi-GPU TP >= 2 raises unconditionally with reason="multi_gpu_tp"
+        DensePrefillChunkDecisionInput tp2 = rx16_allvram;
+        tp2.world_size            = 2u;
+        tp2.rank0_free_vram_bytes = 0u;
+        const auto dec_tp2 = resolve_dense_effective_prefill_chunk(tp2);
+        CHECK(dec_tp2.raised_512_to_2048);
+        CHECK(dec_tp2.effective_max_prefill_chunk == 2048u);
+        CHECK(std::string_view(dec_tp2.reason) == "multi_gpu_tp");
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            log_dense_prefill_chunk_raise(tp2, dec_tp2);
+            REQUIRE(cap.count() == 1u);
+            CHECK(cap.lines()[0].find("multi_gpu_tp") != std::string::npos);
+        }
+
+        // Virtual same-GPU TP, small <32 layer models, and non-512 explicit -ub do NOT raise
+        DensePrefillChunkDecisionInput virt = tp2;
+        virt.same_gpu_virtual = true;
+        CHECK_FALSE(resolve_dense_effective_prefill_chunk(virt).raised_512_to_2048);
+        CHECK(resolve_dense_effective_prefill_chunk(virt).effective_max_prefill_chunk == 512u);
+
+        DensePrefillChunkDecisionInput small_m = rx16;
+        small_m.n_layers = 16u;
+        CHECK_FALSE(resolve_dense_effective_prefill_chunk(small_m).raised_512_to_2048);
+        CHECK(resolve_dense_effective_prefill_chunk(small_m).effective_max_prefill_chunk == 512u);
+
+        DensePrefillChunkDecisionInput explicit_256 = rx16;
+        explicit_256.requested_prefill_chunk = 256u;
+        CHECK_FALSE(resolve_dense_effective_prefill_chunk(explicit_256).raised_512_to_2048);
+        CHECK(resolve_dense_effective_prefill_chunk(explicit_256).effective_max_prefill_chunk == 256u);
+    }
+
+    SUBCASE("3. Core repro: LoRA ON + -ub 512 + 2400-token prompt on raised 2048 runner") {
+        class RaisedBatchRunner final : public IModelRunner {
+        public:
+            Status load(const EngineLoadConfig& cfg) override {
+                DensePrefillChunkDecisionInput in{};
+                in.requested_prefill_chunk = cfg.max_prefill_chunk;
+                in.max_parallel_slots      = cfg.max_parallel_slots;
+                in.n_layers                = 40u;
+                in.world_size              = cfg.world.world_size;
+                in.same_gpu_virtual        = cfg.world.same_gpu_virtual;
+                in.dense_host_stream       = true;
+                in.rank0_free_vram_bytes   = 15000ull << 20u;
+                eff_chunk_                 = resolve_dense_effective_prefill_chunk(in).effective_max_prefill_chunk;
+                return Status::Ok();
+            }
+            Result<StepOutput> prefill(const ForwardRequest&) override { return StepOutput{}; }
+            Result<StepOutput> decode_step(const ForwardRequest&) override { return StepOutput{}; }
+            Result<StepOutput> verify_tree(uint32_t, const DraftTree&, const SamplingConfig&, bool) override {
+                return StepOutput{};
+            }
+            Result<std::vector<float>> get_last_logits_f32() const override { return std::vector<float>{}; }
+            void reset_graphs() noexcept override {}
+            void clear_kv() noexcept override {}
+            void free_seq(uint32_t) noexcept override {}
+            void set_graphs_enabled(bool) noexcept override {}
+            const ModelSpec& spec() const noexcept override { return spec_; }
+            RunnerTelemetry  telemetry() const noexcept override { return RunnerTelemetry{}; }
+            uint32_t         effective_max_prefill_chunk() const noexcept override { return eff_chunk_; }
+
+        private:
+            ModelSpec spec_{};
+            uint32_t  eff_chunk_ = 0u;
+        };
+
+        EngineLoadConfig lcfg{};
+        lcfg.max_prefill_chunk  = 512u; // -ub 512
+        lcfg.max_parallel_slots = 1u;
+
+        RaisedBatchRunner runner;
+        REQUIRE(runner.load(lcfg).ok());
+        REQUIRE(runner.effective_max_prefill_chunk() == 2048u);
+
+        // Prompt of 2400 tokens (> 2048): first prefill chunk executes T = 2048 tokens with LoRA active!
+        constexpr uint32_t kPromptTokens = 2400u;
+        const uint32_t first_chunk_T = std::min<uint32_t>(kPromptTokens, runner.effective_max_prefill_chunk());
+        REQUIRE(first_chunk_T == 2048u);
+
+        const uint32_t eff_prefill_chunk = resolve_server_effective_prefill_chunk(
+            lcfg.max_prefill_chunk, runner.effective_max_prefill_chunk());
+        CHECK(eff_prefill_chunk == 2048u);
+
+        const uint32_t max_lora_T = compute_server_lora_max_batch_tokens(
+            lcfg.max_prefill_chunk, runner.effective_max_prefill_chunk(), lcfg.max_parallel_slots);
+        CHECK(max_lora_T == 2048u);
+        CHECK_MESSAGE(
+            first_chunk_T <= max_lora_T,
+            "Issue #32 overflow: first prefill chunk T=" << first_chunk_T
+            << " exceeds LoRA scratch max_T=" << max_lora_T);
+
+        // Unloaded / fallback runner (effective_max_prefill_chunk()==0) preserves configured chunk and min-32 floor
+        CHECK(resolve_server_effective_prefill_chunk(512u, 0u) == 512u);
+        CHECK(compute_server_lora_max_batch_tokens(16u, 0u, 1u) == 32u);
+    }
+
+    SUBCASE("4. Pre-vision memory estimates (both SWA KV window and LoRA scratch VRAM)") {
+        ServerPreLoadPrefillEstimateInput muse_est{};
+        muse_est.architecture                 = "muse-glimmer";
+        muse_est.configured_max_prefill_chunk = 512u;
+        muse_est.max_parallel_slots           = 1u;
+        muse_est.n_layers                     = 40u;
+        muse_est.world_size                   = 1u;
+        muse_est.same_gpu_virtual             = false;
+        muse_est.dense_host_stream            = true;
+        muse_est.rank0_free_vram_bytes        = 15000ull << 20u;
+
+        const uint32_t pred_muse = predict_server_effective_prefill_chunk(muse_est);
+        CHECK(pred_muse == 2048u);
+
+        // Estimate #1: SWA KV window tokens right before VisionPoolSizingInput
+        const uint64_t swa_toks_eff = estimate_pre_vision_swa_window_tokens(65536u, 4096u, pred_muse);
+        const uint64_t swa_toks_old = estimate_pre_vision_swa_window_tokens(65536u, 4096u, 512u);
+        CHECK(swa_toks_eff == 4096u + 2048u + kKvBlockSize);
+        CHECK(swa_toks_eff > swa_toks_old);
+        CHECK(estimate_pre_vision_swa_window_tokens(65536u, 0u, pred_muse) == 0u);
+
+        // Estimate #2: LoRA VRAM scratch right before VisionPoolSizingInput
+        InMemFs fs;
+        SyntheticLoraSpec sp{};
+        sp.architecture = "muse-glimmer";
+        sp.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 128u, 128u, 16u, GgufQuantType::F16, {}, {}}};
+        const std::filesystem::path lora_path = "mem/issue32_lora.gguf";
+        REQUIRE(write_synthetic_lora_gguf(lora_path, sp, &fs).ok());
+        const std::array<std::filesystem::path, 1> paths = {lora_path};
+
+        const uint32_t lora_est_batch = compute_server_lora_max_batch_tokens(pred_muse, 0u, 1u);
+        CHECK(lora_est_batch == 2048u);
+        const auto bytes_eff = estimate_lora_list_vram_bytes(paths, lora_est_batch, &fs);
+        const auto bytes_512 = estimate_lora_list_vram_bytes(paths, 512u, &fs);
+        REQUIRE(bytes_eff.ok());
+        REQUIRE(bytes_512.ok());
+        CHECK(bytes_eff.value() - bytes_512.value() ==
+              static_cast<uint64_t>(2048u - 512u) * kMaxLoraRank * sizeof(float));
+
+        // Standard dense (e.g. qwen3 36L) also predicts 2048 when eligible; nemotron_h_moe stays 512!
+        ServerPreLoadPrefillEstimateInput q3_est = muse_est;
+        q3_est.architecture = "qwen3";
+        CHECK(predict_server_effective_prefill_chunk(q3_est) == 2048u);
+
+        ServerPreLoadPrefillEstimateInput c3_est = muse_est;
+        c3_est.architecture = "nemotron_h_moe";
+        CHECK(predict_server_effective_prefill_chunk(c3_est) == 512u);
+    }
 }

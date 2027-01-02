@@ -434,6 +434,35 @@ struct ElasticKvBudgetPlan {
 [[nodiscard]] core::Result<ElasticKvBudgetPlan> plan_server_elastic_kv_under_budget(
     const ElasticKvBudgetInput& in);
 
+// Pure Zone 1 server prefill-chunk & LoRA/vision memory sizing helpers (Issue #32):
+[[nodiscard]] uint32_t resolve_server_effective_prefill_chunk(
+    uint32_t configured_max_prefill_chunk,
+    uint32_t runner_effective_max_prefill_chunk) noexcept;
+
+[[nodiscard]] uint32_t compute_server_lora_max_batch_tokens(
+    uint32_t configured_max_prefill_chunk,
+    uint32_t runner_effective_max_prefill_chunk,
+    uint32_t max_parallel_slots) noexcept;
+
+struct ServerPreLoadPrefillEstimateInput {
+    std::string_view architecture;
+    uint32_t         configured_max_prefill_chunk = 512u;
+    uint32_t         max_parallel_slots           = 1u;
+    uint32_t         n_layers                     = 0u;
+    uint32_t         world_size                   = 1u;
+    bool             same_gpu_virtual             = false;
+    bool             dense_host_stream            = false;
+    uint64_t         rank0_free_vram_bytes        = 0u;
+};
+
+[[nodiscard]] uint32_t predict_server_effective_prefill_chunk(
+    const ServerPreLoadPrefillEstimateInput& in) noexcept;
+
+[[nodiscard]] uint64_t estimate_pre_vision_swa_window_tokens(
+    uint32_t max_ctx,
+    uint32_t sliding_window,
+    uint32_t effective_prefill_chunk) noexcept;
+
 [[nodiscard]] core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body);
 [[nodiscard]] nlohmann::json              format_model_status_json(const ModelStatusSnapshot& st);
 
