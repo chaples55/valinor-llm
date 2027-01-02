@@ -1026,3 +1026,102 @@ TEST_CASE("S1.4 Regression Guard: Autopilot selects softened tree defaults for 1
     CHECK(plan_casc_ov.src_tree_alpha == SettingSource::Cli);
     CHECK(plan_casc_ov.src_tree_min_p == SettingSource::Cli);
 }
+
+TEST_CASE("S1.2 Repeatability Guard: CompositeDrafter choices use fixed per-model/card ratio and are 100% invariant to live step timings") {
+    // 1. Fixed plain/draft ratio lookup is deterministic per model architecture and GPU topology
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("muse-glimmer", GpuArch::Gfx12, 1u, false) == doctest::Approx(0.87f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("muse-glimmer", GpuArch::Gfx12, 1u, true)  == doctest::Approx(0.81f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("muse-glimmer", GpuArch::Gfx11, 1u, false) == doctest::Approx(0.88f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("muse-glimmer", GpuArch::Gfx11, 2u, false) == doctest::Approx(0.85f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("nemotron_h_moe", GpuArch::Gfx12, 1u, false) == doctest::Approx(0.83f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("nemotron_h_moe", GpuArch::Gfx11, 1u, false) == doctest::Approx(0.84f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("nemotron_h_moe", GpuArch::Gfx11, 2u, false) == doctest::Approx(0.82f));
+    CHECK(resolve_fixed_plain_to_draft_step_ratio("unknown", GpuArch::Unknown, 1u, false) == doctest::Approx(0.85f));
+
+    // 2. Feed two wildly different live timing series into two identical CompositeDrafter instances:
+    //    - Series A reports fast Copy/plain steps (4 ms) vs slow Neural steps (30 ms)
+    //    - Series B reports slow Copy/plain steps (29.8 ms) vs Neural steps (30 ms)
+    //    Live timings MUST still be logged in stats(), yet EVERY propose_tree() choice MUST be 100% identical!
+    auto sdr_a = SuffixDrafter::create();
+    auto sdr_b = SuffixDrafter::create();
+    REQUIRE(sdr_a.ok());
+    REQUIRE(sdr_b.ok());
+    StubNeuralChainDrafter neural_a;
+    StubNeuralChainDrafter neural_b;
+
+    CompositeDrafterConfig ccfg{};
+    ccfg.adaptive                 = true;
+    ccfg.default_plain_step_ratio = resolve_fixed_plain_to_draft_step_ratio("nemotron_h_moe", GpuArch::Gfx12, 1u, false);
+    CompositeDrafter comp_a(&sdr_a.value(), &neural_a, ccfg);
+    CompositeDrafter comp_b(&sdr_b.value(), &neural_b, ccfg);
+
+    // Seed both drafters with opposite live step-time series (borderline copy-vs-draft regime!)
+    for (int i = 0; i < 6; ++i) {
+        comp_a.observe_step_timing(DraftProposalKind::Neural, 4u, 30.0);
+        comp_a.observe_step_timing(DraftProposalKind::Copy,   4u,  4.0);
+        comp_b.observe_step_timing(DraftProposalKind::Neural, 4u, 30.0);
+        comp_b.observe_step_timing(DraftProposalKind::Copy,   4u, 29.8);
+    }
+    CHECK(comp_a.stats().t_plain_step_ms < 10.0);
+    CHECK(comp_b.stats().t_plain_step_ms > 25.0);
+
+    // Construct a borderline 6-token suffix match (class 1, cold prior 0.45 -> rises smoothly with partial hits)
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < 6; ++i) prompt.push_back(300 + i);
+    for (int32_t i = 0; i < 12; ++i) prompt.push_back(400 + i);
+    prompt.push_back(999);
+    for (int32_t i = 0; i < 6; ++i) prompt.push_back(300 + i);
+
+    const HipStream dummy_stream{};
+    const TreeConfig tcfg{1.0f, 0.0f, 8u, 8u};
+    const std::array<std::vector<int32_t>, 12> accepted_seq = {{
+        {400, 401, 402, 403},
+        {400, 401, 402, 403},
+        {400, 401, 402, 888},
+        {400, 401, 402, 403, 404},
+        {400, 401, 888, 889},
+        {400, 401, 402, 403},
+        {400, 401, 402, 403, 404},
+        {400, 888, 889, 890},
+        {400, 401, 402, 403},
+        {400, 401, 402, 403},
+        {400, 401, 402, 403, 404},
+        {400, 401, 402, 403},
+    }};
+
+    std::vector<DraftProposalKind> run1_kinds;
+    for (size_t step = 0u; step < accepted_seq.size(); ++step) {
+        REQUIRE(comp_a.observe_prompt(prompt).ok());
+        REQUIRE(comp_b.observe_prompt(prompt).ok());
+        DraftTree ta{};
+        DraftTree tb{};
+        REQUIRE(comp_a.propose_tree(dummy_stream, 305, nullptr, tcfg, ta).ok());
+        REQUIRE(comp_b.propose_tree(dummy_stream, 305, nullptr, tcfg, tb).ok());
+
+        CHECK(comp_a.last_proposal_kind() == comp_b.last_proposal_kind());
+        CHECK(ta.n_nodes == tb.n_nodes);
+        for (uint32_t ni = 0u; ni < ta.n_nodes; ++ni) {
+            CHECK(ta.tokens[ni] == tb.tokens[ni]);
+        }
+        run1_kinds.push_back(comp_a.last_proposal_kind());
+
+        REQUIRE(comp_a.commit_accepted(accepted_seq[step], {}).ok());
+        REQUIRE(comp_b.commit_accepted(accepted_seq[step], {}).ok());
+        comp_a.observe_step_timing(comp_a.last_proposal_kind(), static_cast<uint32_t>(accepted_seq[step].size()), 4.0 + static_cast<double>(step));
+        comp_b.observe_step_timing(comp_b.last_proposal_kind(), static_cast<uint32_t>(accepted_seq[step].size()), 29.8 - 0.1 * static_cast<double>(step));
+    }
+    CHECK(comp_a.stats().suffix_proposals == comp_b.stats().suffix_proposals);
+    CHECK(comp_a.stats().neural_proposals == comp_b.stats().neural_proposals);
+    CHECK(comp_a.stats().suffix_proposals >= 1u);
+
+    // 3. reset_state() restores deterministic priors so re-running the exact same sequence on a long-lived server
+    //    produces 100% identical copy-vs-draft decisions on Run 2 (even with live timings still recorded)!
+    comp_a.reset_state();
+    for (size_t step = 0u; step < accepted_seq.size(); ++step) {
+        REQUIRE(comp_a.observe_prompt(prompt).ok());
+        DraftTree ta{};
+        REQUIRE(comp_a.propose_tree(dummy_stream, 305, nullptr, tcfg, ta).ok());
+        CHECK(comp_a.last_proposal_kind() == run1_kinds[step]);
+        REQUIRE(comp_a.commit_accepted(accepted_seq[step], {}).ok());
+    }
+}

@@ -280,6 +280,44 @@ core::Status SuffixDrafter::commit_accepted(
 // ---------------------------------------------------------------------------
 // CompositeDrafter
 // ---------------------------------------------------------------------------
+float resolve_fixed_plain_to_draft_step_ratio(
+    std::string_view model_arch,
+    core::GpuArch gpu_arch,
+    uint32_t world_size,
+    bool host_drafter_fc) noexcept {
+    if (model_arch == "muse-glimmer") {
+        if (host_drafter_fc) {
+            return 0.81f;
+        }
+        if (world_size >= 2u) {
+            return 0.85f;
+        }
+        if (gpu_arch == core::GpuArch::Gfx12) {
+            return 0.87f;
+        }
+        if (gpu_arch == core::GpuArch::Gfx11) {
+            return 0.88f;
+        }
+        return 0.86f;
+    }
+    if (model_arch == "nemotron_h_moe") {
+        if (world_size >= 2u) {
+            return 0.82f;
+        }
+        if (gpu_arch == core::GpuArch::Gfx12) {
+            return 0.83f;
+        }
+        if (gpu_arch == core::GpuArch::Gfx11) {
+            return 0.84f;
+        }
+        return 0.83f;
+    }
+    if (host_drafter_fc) {
+        return 0.80f;
+    }
+    return (world_size >= 2u) ? 0.84f : 0.85f;
+}
+
 uint32_t CompositeDrafter::match_length_bucket(uint32_t match_len) noexcept {
     if (match_len <= 4u)  return 0u;
     if (match_len <= 7u)  return 1u;
@@ -296,7 +334,7 @@ CompositeDrafter::CompositeDrafter(
     reset_adaptive_stats();
 }
 
-void CompositeDrafter::reset_adaptive_stats() noexcept {
+void CompositeDrafter::reset_adaptive_priors() noexcept {
     // Conservative cold-start priors (3 virtual trials) ensure noisy short matches never
     // blindly override neural drafting while shadow updates rapidly promote high-hit classes.
     static constexpr std::array<double, kNumMatchClasses> kPriorRates = {
@@ -312,11 +350,15 @@ void CompositeDrafter::reset_adaptive_stats() noexcept {
         bucket_rates_[i].trials = kPriorTrials;
     }
     recent_draft_tps_ = std::max(1.0, static_cast<double>(cfg_.initial_draft_tokens_per_step));
+    pending_shadow_   = PendingShadow{};
+}
+
+void CompositeDrafter::reset_adaptive_stats() noexcept {
+    reset_adaptive_priors();
     t_draft_step_ms_  = 10.0;
-    t_plain_step_ms_  = t_draft_step_ms_ * std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.5);
+    t_plain_step_ms_  = t_draft_step_ms_ * std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.0);
     has_plain_timing_ = false;
     has_draft_timing_ = false;
-    pending_shadow_   = PendingShadow{};
 }
 
 uint32_t CompositeDrafter::select_copy_length(double p, uint32_t max_avail) const noexcept {
@@ -405,7 +447,7 @@ CompositeDrafterStats CompositeDrafter::stats() const noexcept {
 
 void CompositeDrafter::reset_state() noexcept {
     last_proposal_kind_ = DraftProposalKind::None;
-    pending_shadow_     = PendingShadow{};
+    reset_adaptive_priors();
     if (suffix_ != nullptr) {
         suffix_->reset_state();
     }
@@ -502,10 +544,13 @@ core::Status CompositeDrafter::propose_tree(
             const double p_cls    = bucket_rates_[pending_shadow_.cls].rate();
             const uint32_t n_copy = select_copy_length(p_cls, pending_shadow_.len);
             const double exp_copy = expected_copy_tokens(p_cls, n_copy);
-            const double eff_plain_ms =
-                has_draft_timing_ ? std::min(t_plain_step_ms_, t_draft_step_ms_) : t_plain_step_ms_;
-            const double gain_copy  = exp_copy / std::max(0.01, eff_plain_ms);
-            const double gain_draft = recent_draft_tps_ / std::max(0.01, t_draft_step_ms_);
+            // Fixed deterministic plain/draft step-time ratio per model & card:
+            // live step timings from observe_step_timing() are telemetry-only and
+            // MUST NEVER alter copy-vs-draft choices across repeated runs.
+            const double fixed_ratio =
+                std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.0);
+            const double gain_copy  = exp_copy / fixed_ratio;
+            const double gain_draft = recent_draft_tps_;
 
             if (n_copy > 0u && gain_copy > gain_draft) {
                 // Trim suffix chain to the chosen adaptive copy length n_copy (<= 15)

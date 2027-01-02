@@ -2630,6 +2630,13 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             aux_owners->suffix = std::move(suffix_owner);
             engine::spec::CompositeDrafterConfig ccfg{};
             ccfg.adaptive = resolved_suffix_adaptive;
+            const core::GpuArch rank0_arch =
+                !lcfg.world.ranks.empty() ? lcfg.world.ranks[0].arch : gpu_arch;
+            ccfg.default_plain_step_ratio = engine::spec::resolve_fixed_plain_to_draft_step_ratio(
+                runner->spec().architecture,
+                rank0_arch,
+                runner->world_size(),
+                eff_host_drafter_fc);
             auto parse_env_float_range = [&](const char* var_name, float lo, float hi, float& dst) {
                 if (auto vs = env.get(var_name); vs.has_value() && !vs->empty()) {
                     char* end_ptr = nullptr;

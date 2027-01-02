@@ -1,5 +1,6 @@
 #pragma once
 
+#include "valinor/core/hw_probe.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/engine/hooks.hpp"
 
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace valinor::engine::spec {
@@ -120,6 +122,17 @@ private:
 //     - Overrides neural draft ONLY when gain(copy) > gain(draft)
 //   When adaptive == false, falls back to fixed match/draft length thresholds.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Deterministic fixed plain/draft step-time ratio per model & GPU topology
+//   Used by CompositeDrafter::propose_tree so copy-vs-draft decisions are 100%
+//   repeatable across runs and completely invariant to live wall-clock jitter.
+// ---------------------------------------------------------------------------
+[[nodiscard]] float resolve_fixed_plain_to_draft_step_ratio(
+    std::string_view model_arch,
+    core::GpuArch gpu_arch,
+    uint32_t world_size,
+    bool host_drafter_fc = false) noexcept;
+
 struct CompositeDrafterConfig {
     uint32_t min_override_match_len        = 4u;    // Fixed-threshold mode: min match length
     uint32_t min_override_draft_len        = 2u;    // Fixed-threshold mode: min continuation tokens
@@ -127,7 +140,7 @@ struct CompositeDrafterConfig {
     uint32_t adaptive_min_match_len        = 3u;    // Minimum suffix match length considered by adaptive copy
     float    min_copy_token_prob           = 0.15f; // Include copy token k <= 15 while rate^(k-1) >= threshold
     float    rate_decay                    = 0.85f; // Per-step exponential decay for per-class hit rate
-    float    default_plain_step_ratio      = 0.85f; // Initial t_plain / t_draft ratio before live timings
+    float    default_plain_step_ratio      = 0.85f; // Fixed t_plain / t_draft ratio used for copy-vs-draft decisions
     float    initial_draft_tokens_per_step = 4.5f;  // Initial neural tok/step baseline
 };
 
@@ -227,6 +240,7 @@ private:
         std::array<int32_t, DraftTree::kMaxNodes>    tokens{};
     };
 
+    void reset_adaptive_priors() noexcept;
     [[nodiscard]] uint32_t select_copy_length(double p, uint32_t max_avail) const noexcept;
     [[nodiscard]] static double expected_copy_tokens(double p, uint32_t n_copy) noexcept;
 
