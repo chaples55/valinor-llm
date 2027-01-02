@@ -866,3 +866,163 @@ TEST_CASE("S0.2+S1.x Zone-1 Branch Coverage: draft_score_scale config aliases, a
         CHECK(jm2["last_step_kind"].get<std::string>() == "none");
     }
 }
+
+// ===========================================================================
+// S1.2 + S1.4 Regression Guards: Cold None Timing Poisoning & Budget-Aware Tree Defaults
+// ===========================================================================
+TEST_CASE("S1.2 Regression Guard: Cold initial None step & warm-up spikes cannot poison t_plain_step_ms or lock Copy out") {
+    auto sdr = SuffixDrafter::create();
+    REQUIRE(sdr.ok());
+    StubNeuralChainDrafter neural;
+    CompositeDrafter comp(&sdr.value(), &neural);
+
+    // 1. Cold initial None step (e.g. one-time HIP Graph capture = 200 ms) BEFORE any Neural step
+    //    must be ignored so it cannot permanently set t_plain_step_ms = 200 ms >> t_draft_step_ms!
+    comp.observe_step_timing(DraftProposalKind::None, 1u, 200.0);
+    comp.observe_step_timing(DraftProposalKind::Neural, 4u, 16.0);
+    comp.observe_step_timing(DraftProposalKind::Neural, 4u, 16.0);
+    const auto st_after_cold = comp.stats();
+    CHECK(st_after_cold.t_draft_step_ms == doctest::Approx(16.0));
+    CHECK(st_after_cold.t_plain_step_ms <= st_after_cold.t_draft_step_ms);
+    CHECK(st_after_cold.t_plain_step_ms == doctest::Approx(16.0 * 0.85));
+
+    // 2. Even a subsequent transient warm-up spike on Copy/None is physically bounded by t_draft_step_ms
+    comp.observe_step_timing(DraftProposalKind::None, 1u, 180.0);
+    const auto st_after_spike = comp.stats();
+    CHECK(st_after_spike.t_plain_step_ms <= st_after_spike.t_draft_step_ms);
+
+    // 3. With a strong 12-token file-edit suffix match, Copy MUST be selected (never permanently locked out!)
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < 12; ++i) {
+        prompt.push_back(100 + i);
+    }
+    for (int32_t i = 0; i < 15; ++i) {
+        prompt.push_back(200 + i);
+    }
+    prompt.push_back(999);
+    for (int32_t i = 0; i < 12; ++i) {
+        prompt.push_back(100 + i);
+    }
+    REQUIRE(comp.observe_prompt(prompt).ok());
+
+    const HipStream dummy_stream{};
+    const TreeConfig tcfg{1.0f, 0.0f, 8u, 8u};
+    bool chose_copy = false;
+    for (int step = 0; step < 6; ++step) {
+        DraftTree tree{};
+        REQUIRE(comp.propose_tree(dummy_stream, 111, nullptr, tcfg, tree).ok());
+        if (comp.last_proposal_kind() == DraftProposalKind::Copy) {
+            chose_copy = true;
+            break;
+        }
+        // Target matches the suffix continuation so shadow class rate climbs quickly
+        const std::array<int32_t, 4> acc = {200, 201, 202, 203};
+        REQUIRE(comp.commit_accepted(acc, {}).ok());
+        comp.observe_step_timing(DraftProposalKind::Neural, 4u, 16.0);
+        REQUIRE(comp.observe_prompt(prompt).ok());
+    }
+    CHECK(chose_copy);
+    CHECK(comp.stats().suffix_proposals >= 1u);
+}
+
+TEST_CASE("S1.4 Regression Guard: Autopilot selects softened tree defaults for 16-row models and unsoftened defaults for 8-row models") {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    GpuDeviceInfo gpu{};
+    gpu.device_index       = 0;
+    gpu.rocm_ordinal       = 0;
+    gpu.gfx_target_version = 110000u;
+    gpu.arch               = classify_gfx_version(110000u);
+    gpu.vram_total_mib     = 20480u;
+    gpu.vram_used_mib      = 384u;
+    gpu.vram_free_mib      = 20096u;
+    gpu.render_accessible  = true;
+    gpu.is_unified         = false;
+    gpu.is_discrete        = true;
+    gpu.is_free            = is_gpu_free_for_plan(gpu);
+
+    HardwareSnapshot hw{};
+    hw.probed        = true;
+    hw.is_windows    = false;
+    hw.cpu_cores     = 16u;
+    hw.ram_total_mib = 131072u;
+    hw.ram_avail_mib = 98304u;
+    hw.gpus.push_back(gpu);
+
+    GgufModelSummary dflash{};
+    dflash.architecture            = "dflash";
+    dflash.draft_kind              = DraftKind::DFlash2;
+    dflash.block_count             = 5u;
+    dflash.total_tensor_bytes      = 1984ULL * kMiB;
+    dflash.selector_codebook_bytes = 395ULL * kMiB;
+    dflash.dflash_fc_bytes         = 121ULL * kMiB;
+    dflash.header_hash             = 0xDD02ULL;
+
+    // 1. Wide 16-row tree (muse-glimmer -> draft_n_max = 15): keeps 0.7 / 0.02
+    GgufModelSummary muse{};
+    muse.architecture          = "muse-glimmer";
+    muse.block_count           = 52u;
+    muse.embedding_length      = 6656u;
+    muse.feed_forward_length   = 19968u;
+    muse.head_count            = 32u;
+    muse.head_count_kv         = 2u;
+    muse.key_length            = 128u;
+    muse.sliding_window        = 2048u;
+    muse.vocab_size            = 202048u;
+    muse.context_length        = 262144u;
+    muse.dense_bytes           = 14947ULL * kMiB;
+    muse.embed_bytes           = 722ULL * kMiB;
+    muse.ffn_dense_bytes       = 11122ULL * kMiB;
+    muse.q4k_dense_bytes       = 13452ULL * kMiB;
+    muse.total_tensor_bytes    = muse.dense_bytes;
+    muse.dominant_weight_quant = GgufQuantType::Q4_K;
+    muse.header_hash           = 0xBB03ULL;
+
+    AutopilotInput in_muse{};
+    in_muse.hw      = hw;
+    in_muse.model   = muse;
+    in_muse.drafter = dflash;
+    const auto plan_muse = plan_autopilot(in_muse);
+    CHECK(plan_muse.draft_n_max == 15);
+    CHECK(plan_muse.tree_alpha == doctest::Approx(0.7));
+    CHECK(plan_muse.tree_min_p == doctest::Approx(0.02));
+
+    // 2. Compact 8-row tree (nemotron_h_moe -> draft_n_max = 7): uses 1.0 / 0.0 so depth 4..7 prose paths survive
+    GgufModelSummary casc{};
+    casc.architecture          = "nemotron_h_moe";
+    casc.block_count           = 52u;
+    casc.embedding_length      = 2688u;
+    casc.feed_forward_length   = 1856u;
+    casc.head_count            = 32u;
+    casc.head_count_kv         = 2u;
+    casc.key_length            = 128u;
+    casc.vocab_size            = 131072u;
+    casc.expert_count          = 128u;
+    casc.expert_used_count     = 6u;
+    casc.context_length        = 262144u;
+    casc.dense_bytes           = 2400ULL * kMiB;
+    casc.moe_expert_bytes      = 12800ULL * kMiB;
+    casc.total_tensor_bytes    = casc.dense_bytes + casc.moe_expert_bytes;
+    casc.dominant_weight_quant = GgufQuantType::IQ4_NL;
+    casc.header_hash           = 0xAA03ULL;
+
+    AutopilotInput in_casc{};
+    in_casc.hw      = hw;
+    in_casc.model   = casc;
+    in_casc.drafter = dflash;
+    const auto plan_casc = plan_autopilot(in_casc);
+    CHECK(plan_casc.draft_n_max == 7);
+    CHECK(plan_casc.tree_alpha == doctest::Approx(1.0));
+    CHECK(plan_casc.tree_min_p == doctest::Approx(0.0));
+
+    // 3. Explicit CLI overrides still win on both
+    AutopilotInput in_casc_ov = in_casc;
+    in_casc_ov.overrides.tree_alpha     = 0.85;
+    in_casc_ov.overrides.src_tree_alpha = SettingSource::Cli;
+    in_casc_ov.overrides.tree_min_p     = 0.01;
+    in_casc_ov.overrides.src_tree_min_p = SettingSource::Cli;
+    const auto plan_casc_ov = plan_autopilot(in_casc_ov);
+    CHECK(plan_casc_ov.tree_alpha == doctest::Approx(0.85));
+    CHECK(plan_casc_ov.tree_min_p == doctest::Approx(0.01));
+    CHECK(plan_casc_ov.src_tree_alpha == SettingSource::Cli);
+    CHECK(plan_casc_ov.src_tree_min_p == SettingSource::Cli);
+}

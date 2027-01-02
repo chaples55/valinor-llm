@@ -354,23 +354,40 @@ void CompositeDrafter::observe_step_timing(
         return;
     }
     constexpr double kAlpha = 0.20;
+    const double default_ratio =
+        std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.0);
     if (kind == DraftProposalKind::Neural) {
         if (!has_draft_timing_) {
             t_draft_step_ms_  = step_ms;
             has_draft_timing_ = true;
             if (!has_plain_timing_) {
-                t_plain_step_ms_ =
-                    step_ms * std::clamp(static_cast<double>(cfg_.default_plain_step_ratio), 0.25, 1.5);
+                t_plain_step_ms_ = step_ms * default_ratio;
+            } else if (t_plain_step_ms_ > t_draft_step_ms_) {
+                t_plain_step_ms_ = t_draft_step_ms_;
             }
         } else {
             t_draft_step_ms_ = (1.0 - kAlpha) * t_draft_step_ms_ + kAlpha * step_ms;
+            if (!has_plain_timing_) {
+                t_plain_step_ms_ = t_draft_step_ms_ * default_ratio;
+            } else if (t_plain_step_ms_ > t_draft_step_ms_) {
+                t_plain_step_ms_ = t_draft_step_ms_;
+            }
         }
     } else if (kind == DraftProposalKind::Copy || kind == DraftProposalKind::None) {
+        // Never let a cold initial plain/None step (e.g. one-time HIP Graph capture)
+        // before any Neural step poison t_plain_step_ms_ and lock Copy out permanently.
+        if (kind == DraftProposalKind::None && !has_draft_timing_ && !has_plain_timing_) {
+            return;
+        }
+        // A copy/verify step without neural drafting cannot physically exceed a
+        // draft+verify step in steady state; clamp transient warm-up spikes cleanly.
+        const double eff_ms =
+            has_draft_timing_ ? std::min(step_ms, t_draft_step_ms_) : step_ms;
         if (!has_plain_timing_) {
-            t_plain_step_ms_  = step_ms;
+            t_plain_step_ms_  = eff_ms;
             has_plain_timing_ = true;
         } else {
-            t_plain_step_ms_ = (1.0 - kAlpha) * t_plain_step_ms_ + kAlpha * step_ms;
+            t_plain_step_ms_ = (1.0 - kAlpha) * t_plain_step_ms_ + kAlpha * eff_ms;
         }
     }
 }
@@ -485,7 +502,9 @@ core::Status CompositeDrafter::propose_tree(
             const double p_cls    = bucket_rates_[pending_shadow_.cls].rate();
             const uint32_t n_copy = select_copy_length(p_cls, pending_shadow_.len);
             const double exp_copy = expected_copy_tokens(p_cls, n_copy);
-            const double gain_copy  = exp_copy / std::max(0.01, t_plain_step_ms_);
+            const double eff_plain_ms =
+                has_draft_timing_ ? std::min(t_plain_step_ms_, t_draft_step_ms_) : t_plain_step_ms_;
+            const double gain_copy  = exp_copy / std::max(0.01, eff_plain_ms);
             const double gain_draft = recent_draft_tps_ / std::max(0.01, t_draft_step_ms_);
 
             if (n_copy > 0u && gain_copy > gain_draft) {

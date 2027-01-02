@@ -116,91 +116,6 @@ __global__ void k_moe_router_logits_vec8_t4(
     }
 }
 
-// 4-wave-per-expert single-pass router logits for T in [2..8]:
-// 100% contiguous 512B coalesced NT streaming loads on router_w_f32 (keeps X hot in L1 -> ~2.6 us!).
-__launch_bounds__(128)
-__global__ void k_moe_router_logits_vec4_t8_4w(
-    const _Float16* __restrict__ x_norm_f16,
-    const float*    __restrict__ router_w_f32,
-    float*          __restrict__ logits_f32,
-    uint32_t T,
-    uint32_t H,
-    uint32_t E) {
-    const uint32_t e    = blockIdx.x;
-    const uint32_t wid  = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    if (e >= E) {
-        return;
-    }
-
-    __shared__ float s_red[4][8];
-
-    const uint32_t h4_cnt = H >> 2u;
-    const auto*    x_base = reinterpret_cast<const uint2*>(x_norm_f16);
-    const auto*    w_u4   = reinterpret_cast<const uint4*>(router_w_f32 + static_cast<size_t>(e) * H);
-
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-    float a2 = 0.0f;
-    float a3 = 0.0f;
-    float a4 = 0.0f;
-    float a5 = 0.0f;
-    float a6 = 0.0f;
-    float a7 = 0.0f;
-
-    auto dot4 = [](const uint2& xv, const float4& wv, float acc) -> float {
-        _Float16 hx[4];
-        __builtin_memcpy(hx, &xv, 8u);
-        acc = fmaf(static_cast<float>(hx[0]), wv.x, acc);
-        acc = fmaf(static_cast<float>(hx[1]), wv.y, acc);
-        acc = fmaf(static_cast<float>(hx[2]), wv.z, acc);
-        acc = fmaf(static_cast<float>(hx[3]), wv.w, acc);
-        return acc;
-    };
-
-    for (uint32_t idx = (wid << 5u) | lane; idx < h4_cnt; idx += 128u) {
-        const uint4 raw_w = device::load_u4_nt_dev(w_u4 + idx);
-        float4      wv{};
-        __builtin_memcpy(&wv, &raw_w, 16u);
-        const uint2* xp = x_base + idx;
-        a0 = dot4(*xp, wv, a0);
-        if (T > 1u) { xp += h4_cnt; a1 = dot4(*xp, wv, a1); }
-        if (T > 2u) { xp += h4_cnt; a2 = dot4(*xp, wv, a2); }
-        if (T > 3u) { xp += h4_cnt; a3 = dot4(*xp, wv, a3); }
-        if (T > 4u) { xp += h4_cnt; a4 = dot4(*xp, wv, a4); }
-        if (T > 5u) { xp += h4_cnt; a5 = dot4(*xp, wv, a5); }
-        if (T > 6u) { xp += h4_cnt; a6 = dot4(*xp, wv, a6); }
-        if (T > 7u) { xp += h4_cnt; a7 = dot4(*xp, wv, a7); }
-    }
-
-    #pragma unroll
-    for (int d = 16; d > 0; d >>= 1) {
-        a0 += __shfl_xor(a0, d, 32);
-        if (T > 1u) a1 += __shfl_xor(a1, d, 32);
-        if (T > 2u) a2 += __shfl_xor(a2, d, 32);
-        if (T > 3u) a3 += __shfl_xor(a3, d, 32);
-        if (T > 4u) a4 += __shfl_xor(a4, d, 32);
-        if (T > 5u) a5 += __shfl_xor(a5, d, 32);
-        if (T > 6u) a6 += __shfl_xor(a6, d, 32);
-        if (T > 7u) a7 += __shfl_xor(a7, d, 32);
-    }
-    if (lane == 0u) {
-        s_red[wid][0] = a0;
-        if (T > 1u) s_red[wid][1] = a1;
-        if (T > 2u) s_red[wid][2] = a2;
-        if (T > 3u) s_red[wid][3] = a3;
-        if (T > 4u) s_red[wid][4] = a4;
-        if (T > 5u) s_red[wid][5] = a5;
-        if (T > 6u) s_red[wid][6] = a6;
-        if (T > 7u) s_red[wid][7] = a7;
-    }
-    device::lds_barrier();
-    if (wid == 0u && lane < T) {
-        const float sum = (s_red[0][lane] + s_red[1][lane]) + (s_red[2][lane] + s_red[3][lane]);
-        logits_f32[static_cast<size_t>(lane) * E + e] = sum;
-    }
-}
-
 __launch_bounds__(64)
 __global__ void k_moe_router_logits_vec8_t4_2w(
     const _Float16* __restrict__ x_norm_f16,
@@ -1325,21 +1240,9 @@ core::Status hip_launch_moe_router_topk(
         if (auto st = check_moe_hip("k_moe_router_logits_vec8_t1"); !st.ok()) {
             return st;
         }
-    } else if (vec8_ok && T >= 2u && T <= 8u) {
-        hipLaunchKernelGGL(
-            k_moe_router_logits_vec4_t8_4w,
-            dim3(E, 1u),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            static_cast<const _Float16*>(x_norm_f16),
-            router_w_f32,
-            logits_scratch_f32,
-            T, H, E);
-        if (auto st = check_moe_hip("k_moe_router_logits_vec4_t8_4w"); !st.ok()) {
-            return st;
-        }
     } else if (vec8_ok && T <= 16u) {
+        // Keep exact 1-wave stride-32 dot8 reduction order for ALL T in [2..16] (including T=8
+        // compact verify trees) so router logits remain 0-ULP bit-identical to T==1 & T==16!
         const uint32_t grid_e = (E + 1u) >> 1u;
         const uint32_t grid_t = (T + 3u) >> 2u;
         hipLaunchKernelGGL(
@@ -1450,21 +1353,9 @@ core::Status hip_launch_moe_router_topk_and_bucket(
         if (auto st = check_moe_hip("k_moe_router_logits_vec8_t1"); !st.ok()) {
             return st;
         }
-    } else if (vec8_ok && T <= 8u) {
-        hipLaunchKernelGGL(
-            k_moe_router_logits_vec4_t8_4w,
-            dim3(E, 1u),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            static_cast<const _Float16*>(x_norm_f16),
-            router_w_f32,
-            logits_scratch_f32,
-            T, H, E);
-        if (auto st = check_moe_hip("k_moe_router_logits_vec4_t8_4w"); !st.ok()) {
-            return st;
-        }
     } else if (vec8_ok) {
+        // Keep exact 1-wave stride-32 dot8 reduction order across T=2..16 (including T=8 verify)
+        // for 0-ULP router logit bit-identity against T==1 plain decode.
         const uint32_t grid_e = (E + 1u) >> 1u;
         const uint32_t grid_t = (T + 3u) >> 2u;
         hipLaunchKernelGGL(

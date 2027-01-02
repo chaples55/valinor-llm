@@ -3317,8 +3317,13 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     const std::optional<int32_t> tuned_tp_q8  = active_tuned ? active_tuned->tp_q8_prefill_threshold : std::nullopt;
 
     resolve_i32(ov.draft_n_max, ov.src_draft_n_max, tuned_draft, auto_draft_n, plan.draft_n_max, plan.src_draft_n_max);
-    resolve_f64(ov.tree_alpha, ov.src_tree_alpha, tuned_alpha, 0.7, plan.tree_alpha, plan.src_tree_alpha);
-    resolve_f64(ov.tree_min_p, ov.src_tree_min_p, tuned_min_p, 0.02, plan.tree_min_p, plan.src_tree_min_p);
+    // Softening (0.7) + 2% path floor improves 16-row wide trees (draft_n_max >= 12),
+    // while compact <=8-row trees (e.g. draft_n_max = 7) keep unsoftened depth chains
+    // so prose paths at depth 4..7 are not prematurely pruned.
+    const double auto_tree_alpha = (plan.draft_n_max >= 12) ? 0.7 : 1.0;
+    const double auto_tree_min_p = (plan.draft_n_max >= 12) ? 0.02 : 0.0;
+    resolve_f64(ov.tree_alpha, ov.src_tree_alpha, tuned_alpha, auto_tree_alpha, plan.tree_alpha, plan.src_tree_alpha);
+    resolve_f64(ov.tree_min_p, ov.src_tree_min_p, tuned_min_p, auto_tree_min_p, plan.tree_min_p, plan.src_tree_min_p);
     resolve_i32(ov.suffix_lookup_depth, ov.src_suffix_depth, tuned_suffix, 15, plan.suffix_lookup_depth, plan.src_suffix_depth);
     resolve_i32(ov.gemm_split_k, ov.src_gemm_split_k, tuned_splitk, 0, plan.gemm_split_k, plan.src_gemm_split_k);
     resolve_i32(ov.tp_q8_prefill_threshold, ov.src_tp_q8_prefill_threshold, tuned_tp_q8, 64,
