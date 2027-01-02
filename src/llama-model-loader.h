@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-shard-resolve.h"
 
 #include "ggml-cpp.h"
 
@@ -135,6 +136,13 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    // physical byte ranges of tensors superseded by an external PLE: excluded from prefetch
+    std::map<uint32_t, llama_mmap::ranges> discarded;
+
+    // deterministic resolved file inventory, shared with TP rank 1
+    std::vector<std::string> resolved_backbone_paths;
+    std::vector<std::string> resolved_extra_paths;
+
     llama_files files;
     std::vector<std::string> file_paths;
     llama_ftype ftype;
@@ -203,7 +211,9 @@ struct llama_model_loader {
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
         const std::string & fname,
-        std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
+        std::vector<std::string> & splits, // optional ordered backbone list, only needed for custom naming
+        const std::vector<std::string> & extras, // additional GGUF weight files (--ple/--shard)
+        llama_shard_resolve::backbone_mode backbone_mode, // auto discovery vs explicit complete split list
         FILE * file,
         llama_load_mode load_mode,
         bool check_tensors,

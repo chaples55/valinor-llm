@@ -850,6 +850,10 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // deterministic resolved file inventory (shared with TP rank 1; no process-global shard state)
+    std::vector<std::string> resolved_backbone_paths;
+    std::vector<std::string> resolved_extra_paths;
+
 protected:
     llama_model_params params;
 

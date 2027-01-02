@@ -185,6 +185,23 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-29 — External HY4.1 Flash Engram Shards (`--ple` / `--shard`) Hardening (`feat/external-ple-engram`)
+
+- **Shared metadata-only shard inventory (`src/llama-shard-resolve.h`, `src/llama.cpp`, `include/llama.h`, `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.h`, `src/llama-context.cpp`):**
+  - Separated the explicitly ordered backbone split list from standalone extra weight files via `llama_model_load_from_splits_ex`, restoring the public `llama_model_load_from_splits` custom-filename contract and replacing basename matching with GGUF `split.count`/`split.no` validation.
+  - Restored strict backbone tensor-count validation before extras are incorporated, allowed only a single PLE-only extra to replace `per_layer_token_embd.weight`, rejected duplicate PLE tables / ambiguous mappings, and kept physical file indices correct when a numbered PLE shard is skipped.
+  - Established RAII ownership of GGML metadata contexts immediately on open, eliminating the context leak on skipped/exception paths, and avoided repeated metadata opens across loader, Autopilot, fit and TP.
+  - Excluded superseded embedded PLE byte ranges from eager mmap prefetch while preserving `TENSOR_READ_LAZY` and the existing Engram computation/graph.
+  - Added architecture and available Engram KV compatibility checks (contradictions rejected, stripped tables warn), and replaced the mutable process-global TP shard vector with the owning rank-0 model's resolved inventory.
+- **Configuration, planning and utilities (`common/arg.cpp`, `common/common.cpp`, `common/common.h`, `common/fit.cpp`, `common/fit.h`, `common/valinor-autopilot.cpp`, `common/valinor-autopilot.h`, `tools/fit-params/fit-params.cpp`, `tools/batched-bench/batched-bench.cpp`, `tools/valinor-launcher/launcher-core.cpp`, `tools/valinor-launcher/launcher-core.h`, `tools/valinor-launcher/valinor-launcher.cpp`, `tools/valinor-launcher/web/tooltips.js`):**
+  - Made explicit CLI `--ple`/`--shard` supersede `LLAMA_ARG_SHARD`, deduplicated shard paths, and aligned Autopilot's dry-run inventory with the loader.
+  - Added `common_load_model()` so `batched-bench`, `--fit` and the main server honour extra shards (vocabulary-only `tokenize` intentionally ignores weights).
+  - Unified launcher planning and launch argument tokenisation so CSV quoting of comma-bearing shard paths is preserved identically.
+- **Regression coverage & docs (`tests/test-external-shard-resolve.cpp`, `tests/CMakeLists.txt`, `docs/VALINOR-FLAGS-REFERENCE.md`, `docs/VALINOR-FEATURES.md`):** synthetic GGUF fixtures for resolution/validation/CLI precedence plus flag and feature documentation. DFly speculative decoding and HIP kernels untouched.
+- **Loader APIs:** `llama_model_load_from_file_ex` discovers numbered splits from the primary file. `llama_model_load_from_splits_ex` takes the complete ordered backbone list. Both accept extra shards separately. TP rank 1 retains the logical positions of skipped splits.
+
+---
+
 ## 2026-12-28 — Launcher `--autostart` Using the Last Saved Configuration
 
 - Added `valinor-launcher --autostart` to start `llama-server` with the persisted current profile/configuration. Autostart refuses to run when no `launcher.json` or legacy Windows `launcher.ini` exists, so first-time use must select a model through the normal launcher flow first.

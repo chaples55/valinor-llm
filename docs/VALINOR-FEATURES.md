@@ -119,6 +119,24 @@ Complements `--kv-host-sparse` on 16–24 GiB GPUs by reclaiming static compute-
 
 ---
 
+## 4b. External HY4.1 Flash Engram Table (`--ple` / `--shard`)
+
+HY4.1 Flash's large `per_layer_token_embd.weight` (Engram/PLE) table can live outside the backbone GGUF(s) and be supplied as a standalone single-tensor GGUF:
+
+```bash
+LLAMA_TP=1 ./build/bin/llama-server \
+  -m /models/HY4.1-00001-of-00002.gguf \
+  --ple "/otherdrive/HY4.1-per_layer_token_embd-Q8_0.gguf" \
+  --fit on -ngl 99
+```
+
+- `--ple` and `--shard` are aliases for the same repeatable CSV-parsed option (`LLAMA_ARG_SHARD` sets the default; explicit CLI wins). The inline `--ple=VALUE` form is equivalent (split on the first `=`). Quote fields containing commas.
+- Works with omitted numbered PLE shards, embedded PLE shards being overridden, alternate quantisations, custom-named ordered splits (`llama_model_load_from_splits`), and splits spread across drives.
+- The replacement table keeps the existing `TENSOR_READ_LAZY` host-backed path; superseded embedded bytes are excluded from prefetch rather than copied into RAM.
+- Backbone tensor-count validation remains strict; duplicate PLE tables or contradictory Engram metadata fail clearly. Stripped tables lack identifying metadata and emit a compatibility warning.
+- Engram metadata comparisons are width-agnostic for integers (`u32` 7 equals `i64` 7) and exact for strings; a single-file backbone (`split.count` = 1) may omit `split.no`.
+- This is specific to HY4.1 Flash's Engram table loading. The external DFly2.1 draft model uses `-md` (speculative decoding) and is never treated as a target shard; vision projectors use `--mmproj`.
+
 ## 5. `IQ4_KS` Quantization
 
 Valinor includes full `IQ4_KS` support across GGML, CPU (scalar + AVX2), CUDA/HIP (`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` prefill), `gguf-py`, and `test-backend-ops`.

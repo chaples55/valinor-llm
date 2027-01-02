@@ -90,6 +90,7 @@ struct valinor_user_overrides {
     bool        skip_for_meta_cmd       = false; // --help, --version, --list-devices
 
     std::string model_path;
+    std::vector<std::string> model_shards;
     std::string draft_path;
     std::string mmproj_path;
     bool        mmproj_no_offload       = false;
@@ -266,7 +267,7 @@ bool valinor_gpu_is_free_for_plan(const valinor_gpu_info & g);
 
 // Runtime probes
 valinor_hw_snapshot    valinor_probe_hw();
-valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path);
+valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path, const std::vector<std::string> * model_shards = nullptr);
 valinor_user_overrides valinor_parse_overrides(int argc, char ** argv);
 
 // Pure policy computation

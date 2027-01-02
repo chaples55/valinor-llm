@@ -21,6 +21,15 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--monitor-data-dir PATH` | OS state dir | untouched | Directory for built-in Valinor Monitor settings and long-term telemetry (`off` / `none` for in-memory only; env `VALINOR_MONITOR_DATA_DIR`). |
 | `--monitor-hw` / `--no-monitor-hw` | on | untouched | Enable or disable built-in Valinor Monitor hardware telemetry (env `VALINOR_MONITOR_HW`). |
 
+### External GGUF Shards (HY4.1 Flash Engram Table)
+
+| Flag / Variable | C++ Default | Description |
+|---|---|---|
+| `--ple FNAME,...` / `--shard FNAME,...` | none | Additional standalone GGUF weight files appended after the automatically discovered backbone splits. `--ple` is an alias for `--shard`. Repeatable; values are CSV-parsed with quoted fields and doubled quotes (`--ple "D:/a,b/table.gguf"`). The inline `--ple=VALUE`/`--shard=VALUE` form is equivalent (split on the first `=`); empty or flag-like values are rejected in both forms. Paths may live on different drives. |
+| `LLAMA_ARG_SHARD` | none | Environment list of extra shards, using the same CSV syntax; the first explicit CLI `--ple`/`--shard` supersedes it. |
+
+Rules: a single-tensor GGUF containing `per_layer_token_embd.weight` can replace the embedded HY4.1 Flash Engram table (or supply a numbered PLE shard that was omitted). Only one external PLE table is permitted; duplicate PLE tables, contradictory architecture/Engram metadata (integer metadata compares across widths — `u32` 7 equals `i64` 7; strings stay exact; mixed string/numeric and float/integer pairs are rejected), missing non-PLE backbone tensors and duplicate tensors are rejected. A single-file backbone (`split.count` = 1) may omit `split.no`; a present nonzero `split.no` is rejected there. Stripped standalone tables (no identifying Engram KV keys) remain usable with a diagnostic warning; alternate quantisations are allowed. The superseded embedded table's physical byte range is excluded from eager mmap prefetch while the replacement stays lazy/host-backed. Autopilot, `--fit` / `fit-params`, `batched-bench` and TP rank 1 consume the same resolved file inventory. In the Launcher's Extra Args field, shell-style double quotes delimit a CSV field: `--ple A.gguf,B.gguf` gives two files, `--ple "A,B.gguf"` gives one comma-bearing filename, and `--ple "A,B.gguf",C.gguf` gives one comma-bearing filename followed by a second file. External DFly draft models remain independent (`-md`), and `--mmproj` remains separate from target shards.
+
 ### MoE Expert Cache & Routing
 
 | Flag | C++ Default | Autopilot Default | Description |

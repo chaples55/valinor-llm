@@ -807,19 +807,39 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     auto parse_cli_args = [&]() {
         std::set<std::string> seen_args;
+        bool shard_cli_seen = false;
 
         for (int i = 1; i < argc; i++) {
             const std::string arg_prefix = "--";
 
             std::string arg = argv[i];
+            // --ple/--shard also accept the --flag=VALUE form: split on the
+            // first '=' only (values may contain '=') and keep the value
+            // verbatim by splitting before underscore normalization. Other
+            // options keep their exact full-argv lookup, unchanged.
+            std::string inline_val;
+            bool has_inline_val = false;
+            const size_t eq_pos = arg.find('=');
+            if (eq_pos != std::string::npos) {
+                const std::string head = arg.substr(0, eq_pos);
+                if (head == "--ple" || head == "--shard") {
+                    has_inline_val = true;
+                    inline_val = arg.substr(eq_pos + 1);
+                    arg = head;
+                }
+            }
             if (arg.compare(0, arg_prefix.size(), arg_prefix) == 0) {
                 std::replace(arg.begin(), arg.end(), '_', '-');
             }
             if (arg_to_options.find(arg) == arg_to_options.end()) {
                 throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
             }
+            const bool ple_shard = (arg == "--ple" || arg == "--shard");
             if (!seen_args.insert(arg).second) {
-                const bool skip = (arg == "--spec-type");
+                // --ple/--shard are documented as repeatable accumulating flags,
+                // so a repeated use must not emit the misleading
+                // "only last value will be used" DEPRECATED warning.
+                const bool skip = (arg == "--spec-type") || ple_shard;
 
                 if (!skip) {
                     LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
@@ -830,6 +850,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             bool is_positive = tmp.second;
             if (opt.has_value_from_env()) {
                 fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
+            }
+            // explicit CLI shard options supersede LLAMA_ARG_SHARD
+            if (!shard_cli_seen && (arg == "--ple" || arg == "--shard")) {
+                params.model.shards.clear();
+                shard_cli_seen = true;
             }
             try {
                 if (opt.handler_void) {
@@ -842,8 +867,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 }
 
                 // arg with single value
-                check_arg(i);
-                std::string val = argv[++i];
+                std::string val;
+                if (has_inline_val) {
+                    val = std::move(inline_val);
+                } else {
+                    check_arg(i);
+                    val = argv[++i];
+                }
+                // --ple/--shard reject empty or missing values (a following
+                // flag is not swallowed as the value); matches the launcher's
+                // normalization so both forms fail identically.
+                if (ple_shard && (val.empty() || val[0] == '-')) {
+                    throw std::invalid_argument("expected value for argument");
+                }
                 if (opt.handler_int) {
                     opt.handler_int(params, std::stoi(val));
                     continue;
@@ -1228,18 +1264,67 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 
     std::set<std::string> seen_args;
 
+    // --ple/--shard accumulate CSV entries across repeated occurrences (and both
+    // aliases), deduplicating like the main parser instead of overwriting earlier
+    // values. Re-quote fields containing commas/quotes so the resulting CSV string
+    // round-trips through parse_csv_row when the preset is applied to child servers.
+    auto append_shard_csv = [](std::string & dst, const std::string & add) {
+        std::vector<std::string> items;
+        for (const auto & item : parse_csv_row(dst)) {
+            if (!item.empty()) items.push_back(item);
+        }
+        for (const auto & item : parse_csv_row(add)) {
+            if (!item.empty() && std::find(items.begin(), items.end(), item) == items.end()) {
+                items.push_back(item);
+            }
+        }
+        dst.clear();
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) dst.push_back(',');
+            const std::string & item = items[i];
+            if (item.find_first_of(",\"") != std::string::npos) {
+                dst.push_back('"');
+                for (char c : item) {
+                    if (c == '"') dst.push_back('"');
+                    dst.push_back(c);
+                }
+                dst.push_back('"');
+            } else {
+                dst += item;
+            }
+        }
+    };
+
     for (int i = 1; i < argc; i++) {
         const std::string arg_prefix = "--";
 
         std::string arg = argv[i];
+        // --ple/--shard also accept --flag=VALUE: split on the first '=' only,
+        // before underscore normalization, so values keep underscores and '='.
+        // Mirrors parse_cli_args() (arg.cpp:815-829).
+        std::string inline_val;
+        bool has_inline_val = false;
+        const size_t eq_pos = arg.find('=');
+        if (eq_pos != std::string::npos) {
+            const std::string head = arg.substr(0, eq_pos);
+            if (head == "--ple" || head == "--shard") {
+                has_inline_val = true;
+                inline_val = arg.substr(eq_pos + 1);
+                arg = head;
+            }
+        }
         if (arg.compare(0, arg_prefix.size(), arg_prefix) == 0) {
             std::replace(arg.begin(), arg.end(), '_', '-');
         }
         if (arg_to_options.find(arg) == arg_to_options.end()) {
             throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
         }
+        const bool ple_shard = (arg == "--ple" || arg == "--shard");
         if (!seen_args.insert(arg).second) {
-            const bool skip = (arg == "--spec-type");
+            // --ple/--shard are repeatable accumulating flags; repeated use
+            // must not emit the misleading "only last value will be used"
+            // DEPRECATED warning (mirrors parse_cli_args exemption).
+            const bool skip = (arg == "--spec-type") || ple_shard;
 
             if (!skip) {
                 LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
@@ -1254,14 +1339,25 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
         }
         if (opt.value_hint != nullptr) {
             // arg with single value
-            check_arg(i);
-            val = argv[++i];
+            if (has_inline_val) {
+                val = std::move(inline_val);
+            } else {
+                check_arg(i);
+                val = argv[++i];
+            }
+            if (ple_shard && (val.empty() || val[0] == '-')) {
+                throw std::invalid_argument("expected value for argument");
+            }
         }
         if (opt.value_hint_2 != nullptr) {
             // TODO: support arg with 2 values
             throw std::invalid_argument("error: argument with 2 values is not yet supported\n");
         }
-        out_map[opt] = val;
+        if (ple_shard) {
+            append_shard_csv(out_map[opt], val);
+        } else {
+            out_map[opt] = val;
+        }
     }
 
     return true;
@@ -1323,54 +1419,6 @@ bool common_arg_utils::is_falsey(const std::string & value) {
 
 bool common_arg_utils::is_autoy(const std::string & value) {
     return value == "auto" || value == "-1";
-}
-
-// Simple CSV parser that handles quoted fields and escaped quotes
-// example:
-//    input:  value1,"value, with, commas","value with ""escaped"" quotes",value4
-//    output: [value1] [value, with, commas] [value with "escaped" quotes] [value4]
-static std::vector<std::string> parse_csv_row(const std::string& input) {
-    std::vector<std::string> fields;
-    std::string field;
-    bool in_quotes = false;
-
-    for (size_t i = 0; i < input.length(); ++i) {
-        char ch = input[i];
-
-        if (ch == '"') {
-            if (!in_quotes) {
-                // start of quoted field (only valid if at beginning of field)
-                if (!field.empty()) {
-                    // quote appeared in middle of unquoted field, treat as literal
-                    field += '"';
-                } else {
-                    in_quotes = true; // start
-                }
-            } else {
-                if (i + 1 < input.length() && input[i + 1] == '"') {
-                    // escaped quote: ""
-                    field += '"';
-                    ++i; // skip the next quote
-                } else {
-                    in_quotes = false; // end
-                }
-            }
-        } else if (ch == ',') {
-            if (in_quotes) {
-                field += ',';
-            } else {
-                fields.push_back(std::move(field));
-                field.clear();
-            }
-        } else {
-            field += ch;
-        }
-    }
-
-    // Add the last field
-    fields.push_back(std::move(field));
-
-    return fields;
 }
 
 // Split a "FNAME:SCALE" entry on the last colon so Windows drive letters
@@ -3256,6 +3304,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.model.path = value;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
+    add_opt(common_arg(
+        {"--ple", "--shard"}, "FNAME,...",
+        "extra GGUF shards for the model, comma separated; may be given more than once\n"
+        "paths may live anywhere, including on different drives; --ple is an alias for --shard",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                if (!item.empty() && std::find(params.model.shards.begin(), params.model.shards.end(), item) == params.model.shards.end()) {
+                    params.model.shards.push_back(item);
+                }
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_ARG_SHARD"));
     add_opt(common_arg(
         {"-mu", "--model-url"}, "MODEL_URL",
         "model download url (default: unused)",

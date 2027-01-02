@@ -1336,6 +1336,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    const std::vector<std::string> extra_paths = params.model.get_extra_paths();
+
     static const bool tp_on_env_fit = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
     if (tp_on_env_fit) {
         mparams.tp_rank   = 0;
@@ -1376,7 +1378,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
             (has_draft && !spec_dspine2 && !spec_dfly2) || spec_mtp ? &extra : nullptr,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+            &extra_paths);
     }
 
     // tensor-parallel (plan T3): the main model is rank 0 of 2; llama_context loads rank 1
@@ -1384,10 +1387,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (tp_on_env) {
         mparams.tp_rank   = 0;
         mparams.tp_nranks = 2;
-        llama_tp_set_model_path(params.model.path.c_str());
         llama_tp_set_buft_overrides(params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data());
     }
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = common_load_model(params.model.path, extra_paths, mparams);
     if (model == NULL) {
         return;
     }
@@ -1812,6 +1814,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     }
 
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
+}
+
+llama_model * common_load_model(const std::string & path_model,
+                                const std::vector<std::string> & extra_paths,
+                                struct llama_model_params params) {
+    if (extra_paths.empty()) {
+        return llama_model_load_from_file(path_model.c_str(), params);
+    }
+    // Primary path + extras enters automatic numbered split discovery; an explicitly
+    // complete ordered backbone list is only passed via llama_model_load_from_splits_ex.
+    std::vector<const char *> c_extras;
+    c_extras.reserve(extra_paths.size());
+    for (const auto & p : extra_paths) {
+        c_extras.push_back(p.c_str());
+    }
+    return llama_model_load_from_file_ex(path_model.c_str(), c_extras.data(), c_extras.size(), params);
 }
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {

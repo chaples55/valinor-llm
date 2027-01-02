@@ -583,6 +583,28 @@ extern "C" {
                                  size_t    n_paths,
               struct llama_model_params    params);
 
+    // Load a single primary GGUF, automatically discovering numbered backbone splits
+    // from its split.count/split.no (<prefix>-00001-of-000NN.gguf, ...), plus additional
+    // standalone GGUF weight files (e.g. --ple/--shard) appended after the backbone.
+    // path_model is required; extras may be nullptr only when n_extras == 0.
+    LLAMA_API struct llama_model * llama_model_load_from_file_ex(
+                             const char * path_model,
+                             const char ** extras,
+                                 size_t    n_extras,
+              struct llama_model_params    params);
+
+    // Load an explicitly complete ordered backbone split set (custom naming supported;
+    // paths[0] must be the first split, n_paths must match split.count) plus additional
+    // standalone GGUF weight files (e.g. --ple/--shard). paths must be non-null and
+    // n_paths >= 1; extras may be nullptr only when n_extras == 0. For automatic split
+    // discovery with extra shards, use llama_model_load_from_file_ex.
+    LLAMA_API struct llama_model * llama_model_load_from_splits_ex(
+                             const char ** paths,
+                                 size_t    n_paths,
+                             const char ** extras,
+                                 size_t    n_extras,
+              struct llama_model_params    params);
+
     LLAMA_API void llama_model_save_to_file(
             const struct llama_model * model,
                         const char * path_model);

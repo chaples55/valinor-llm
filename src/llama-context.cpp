@@ -800,10 +800,28 @@ llama_context::llama_context(
                 mp1.tp_nranks = 2;
                 auto & r1_model = tp_is_mtp ? g_tp_rank1_dft_model : g_tp_rank1_model;
                 auto & r1_ctx   = tp_is_mtp ? g_tp_rank1_dft_ctx   : g_tp_rank1_ctx;
-                const char * r1_path = tp_is_mtp ? llama_tp_draft_model_path() : llama_tp_model_path();
+                // rank 1 uses rank 0's complete logical backbone inventory (including
+                // skipped PLE slots) + extras so the resolver repeats the same
+                // replacement decisions; no process-global shard state.
+                const std::vector<std::string> * backbone = tp_is_mtp ? nullptr : &model.resolved_backbone_paths;
+                const std::vector<std::string> * extras   = tp_is_mtp ? nullptr : &model.resolved_extra_paths;
+                // non-MTP single-file models (no --ple/--shard) have no TP path set:
+                // derive the primary path from rank 0's resolved inventory (owned by the
+                // rank-0 model, which outlives context construction), falling back to the
+                // externally-set TP path only when the inventory is empty.
+                const char * r1_path = tp_is_mtp ? llama_tp_draft_model_path()
+                                     : (!backbone->empty() ? (*backbone)[0].c_str() : llama_tp_model_path());
                 if (!r1_model) {
                     try {
-                        r1_model.reset(llama_model_load_from_file(r1_path, mp1));
+                        if (tp_is_mtp || (extras->empty() && backbone->size() <= 1)) {
+                            r1_model.reset(llama_model_load_from_file(r1_path, mp1));
+                        } else {
+                            std::vector<const char *> r1_paths, r1_extras;
+                            for (const auto & p : *backbone) r1_paths.push_back(p.c_str());
+                            for (const auto & p : *extras)   r1_extras.push_back(p.c_str());
+                            r1_model.reset(llama_model_load_from_splits_ex(
+                                r1_paths.data(), r1_paths.size(), r1_extras.data(), r1_extras.size(), mp1));
+                        }
                         if (tp_is_mtp && r1_model && g_tp_rank1_model) {
                             if (!llama_model_share_mtp_io(r1_model.get(), g_tp_rank1_model.get())) {
                                 LLAMA_LOG_ERROR("%s: tensor-parallel MTP: llama_model_share_mtp_io failed on rank 1\n", __func__);

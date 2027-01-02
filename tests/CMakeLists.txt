@@ -433,6 +433,7 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build_and_test(test-valinor-autopilot.cpp)
+llama_build_and_test(test-external-shard-resolve.cpp)
 llama_build_and_test(test-dev-reconfigure.cpp)
 llama_build_and_test(test-cuda-q8-cublas-regressions.cpp LINK ggml)
 llama_build_and_test(test-tp-sync.cpp)

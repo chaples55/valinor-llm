@@ -138,7 +138,7 @@ window.VALINOR_TOOLTIPS = {
   extra_args: {
     title: "Extra CLI Arguments",
     eli5: "A power-user escape hatch to pass any extra llama-server flags directly (e.g., --metrics or --slots). For API keys, use the API Keys tab in Settings.",
-    good: "Experimental Valinor flags or custom llama-server options not shown as dedicated controls."
+    good: "Experimental Valinor flags or custom llama-server options not shown as dedicated controls. For --ple/--shard, unquoted commas split CSV filenames while double quotes protect a comma-bearing filename (e.g. --ple \"A,B.gguf\")."
   },
   api_keys_require: {
     title: "Require API Key Authentication",

@@ -317,6 +317,19 @@ struct common_params_model {
     std::string hf_file     = ""; // HF file
     std::string docker_repo = ""; // Docker repo
 
+    std::vector<std::string> shards; // extra GGUF shards (--ple): the Hy4.1 Engram table arrives this way
+
+    // Ordered backbone path + standalone extra weight files, kept separate for the loader.
+    std::vector<std::string> get_extra_paths() const {
+        std::vector<std::string> extra;
+        for (const auto & shard : shards) {
+            if (!shard.empty() && shard != path && std::find(extra.begin(), extra.end(), shard) == extra.end()) {
+                extra.push_back(shard);
+            }
+        }
+        return extra;
+    }
+
     std::string get_name() const {
         if (!hf_repo.empty()) {
             return hf_repo;
@@ -909,6 +922,47 @@ inline std::vector<std::string> string_split<std::string>(const std::string & st
     return parts;
 }
 
+namespace common_arg_utils {
+
+// Parse one CSV row, including quoted fields and doubled quotes. Shared by the
+// CLI parser and autopilot's pre-init shard probe.
+inline std::vector<std::string> parse_csv_row(const std::string & input) {
+    std::vector<std::string> fields;
+    std::string field;
+    bool in_quotes = false;
+
+    for (size_t i = 0; i < input.length(); ++i) {
+        const char ch = input[i];
+        if (ch == '"') {
+            if (!in_quotes) {
+                if (!field.empty()) {
+                    field += '"';
+                } else {
+                    in_quotes = true;
+                }
+            } else if (i + 1 < input.length() && input[i + 1] == '"') {
+                field += '"';
+                ++i;
+            } else {
+                in_quotes = false;
+            }
+        } else if (ch == ',') {
+            if (in_quotes) {
+                field += ',';
+            } else {
+                fields.push_back(field);
+                field.clear();
+            }
+        } else {
+            field += ch;
+        }
+    }
+    fields.push_back(field);
+    return fields;
+}
+
+} // namespace common_arg_utils
+
 // remove when moving to c++20
 inline bool string_starts_with(std::string_view str, std::string_view prefix) {
     return str.size() >= prefix.size() &&
@@ -1069,6 +1123,10 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+// Load the primary model together with its --ple/--shard extra GGUF files.
+llama_model * common_load_model(const std::string & path_model,
+                                const std::vector<std::string> & extra_paths,
+                                struct llama_model_params params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
 // clear LoRA adapters from context, then apply new list of adapters

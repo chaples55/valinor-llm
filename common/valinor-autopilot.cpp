@@ -1,6 +1,7 @@
 #include "valinor-autopilot.h"
 #include "valinor-kv-estimate.h"
 #include "../src/llama-memd-proto.h"
+#include "../src/llama-shard-resolve.h"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -287,26 +288,6 @@ static void accumulate_shard_tensors(
     }
 }
 
-// Reconstruct shard path from "...-00001-of-00033.gguf" -> shard index (1-based).
-static std::string make_shard_path(const std::string & first_path, uint32_t shard_1based, uint32_t split_count) {
-    const std::string needle = "-of-";
-    const size_t pos = first_path.rfind(needle);
-    if (pos == std::string::npos || pos < 6) {
-        return "";
-    }
-    const size_t dash = first_path.rfind('-', pos - 1);
-    if (dash == std::string::npos) {
-        return "";
-    }
-    const size_t ext = first_path.rfind(".gguf");
-    if (ext == std::string::npos || ext <= pos + needle.size()) {
-        return "";
-    }
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "-%05u-of-%05u", shard_1based, split_count);
-    return first_path.substr(0, dash) + buf + first_path.substr(ext);
-}
-
 // Validate a Strata/Valinor binary expert ranking header ("STRP", ver 1 or 2, n_layers, n_experts).
 static bool validate_ranking_file(const std::string & path, uint32_t block_count, uint32_t expert_count) {
     std::FILE * f = std::fopen(path.c_str(), "rb");
@@ -508,6 +489,48 @@ static bool flag_in_argv(int argc, char ** argv, std::initializer_list<const cha
         }
     }
     return false;
+}
+
+static void append_model_shards(const std::string & value, std::vector<std::string> & shards) {
+    for (const auto & item : common_arg_utils::parse_csv_row(value)) {
+        if (!item.empty() && std::find(shards.begin(), shards.end(), item) == shards.end()) {
+            shards.push_back(item);
+        }
+    }
+}
+
+static void parse_model_shard_args(int argc, char ** argv, std::vector<std::string> & shards) {
+    append_model_shards(common_get_env("LLAMA_ARG_SHARD"), shards);
+    bool shard_cli_seen = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) {
+            continue;
+        }
+        const std::string arg(argv[i]);
+        for (const char * flag : { "--ple", "--shard" }) {
+            const size_t flen = std::strlen(flag);
+            const bool matches = arg == flag ||
+                (arg.size() > flen && arg.compare(0, flen, flag) == 0 && arg[flen] == '=');
+            if (!matches) {
+                continue;
+            }
+            if (!shard_cli_seen) {
+                shards.clear(); // explicit CLI supersedes LLAMA_ARG_SHARD
+                shard_cli_seen = true;
+            }
+            if (arg.size() > flen) {
+                // Match arg.cpp:879: empty or flag-like inline values are not
+                // consumed as shard names (the main parser rejects them).
+                const std::string val = arg.substr(flen + 1);
+                if (!val.empty() && val[0] != '-') {
+                    append_model_shards(val, shards);
+                }
+            } else if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                append_model_shards(argv[++i], shards);
+            }
+            break;
+        }
+    }
 }
 
 } // namespace
@@ -1003,7 +1026,7 @@ valinor_hw_snapshot valinor_probe_hw() {
     return hw;
 }
 
-valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path) {
+valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path, const std::vector<std::string> * model_shards) {
     valinor_model_snapshot m;
     m.path       = model_path;
     m.draft_path = draft_path;
@@ -1012,13 +1035,19 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         return m;
     }
 
-    gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/nullptr };
-    gguf_context * ctx = gguf_init_from_file(model_path.c_str(), gp);
-    if (!ctx) {
+    // Use the same metadata-only shard resolver as the loader/fit/TP.
+    // A failed resolution leaves probed == false instead of reporting an incomplete estimate.
+    const std::vector<std::string> empty_backbone;
+    auto inv = llama_shard_resolve::resolve(model_path, empty_backbone,
+                                            model_shards ? *model_shards : empty_backbone,
+                                            llama_shard_resolve::backbone_mode::auto_discover);
+    if (!inv.ok) {
+        LOG_WRN("%s: shard resolution failed for %s: %s\n", __func__, model_path.c_str(), inv.error.c_str());
         return m;
     }
     m.probed = true;
 
+    const gguf_context * ctx = inv.files[0].gguf.get();
     gguf_read_str_key(ctx, "general.architecture", m.arch);
 
     uint64_t val = 0;
@@ -1035,21 +1064,20 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
     }
 
     accumulate_shard_tensors(ctx, m.expert_bytes, m.ple_bytes, m.dense_bytes, m.q4k_dense_bytes, m.qwmma_dense_bytes);
-    gguf_free(ctx);
-
-    // For sharded GGUF files, peek remaining shard headers (no_alloc, header-only).
-    if (m.split_count > 1) {
-        for (uint32_t s = 2; s <= m.split_count; ++s) {
-            const std::string sp = make_shard_path(model_path, s, m.split_count);
-            if (sp.empty()) {
-                break;
-            }
-            gguf_context * sctx = gguf_init_from_file(sp.c_str(), gp);
-            if (!sctx) {
-                continue;
-            }
-            accumulate_shard_tensors(sctx, m.expert_bytes, m.ple_bytes, m.dense_bytes, m.q4k_dense_bytes, m.qwmma_dense_bytes);
-            gguf_free(sctx);
+    for (const auto & fi : inv.files) {
+        if (fi.path == model_path || fi.skipped) {
+            continue;
+        }
+        uint64_t expert_bytes = 0, ple_bytes = 0, dense_bytes = 0, q4k_dense_bytes = 0, qwmma_dense_bytes = 0;
+        accumulate_shard_tensors(fi.gguf.get(), expert_bytes, ple_bytes, dense_bytes, q4k_dense_bytes, qwmma_dense_bytes);
+        if (fi.extra && fi.ple_only) {
+            m.ple_bytes = ple_bytes; // external table replaces the embedded one
+        } else {
+            m.expert_bytes    += expert_bytes;
+            m.ple_bytes       += ple_bytes;
+            m.dense_bytes     += dense_bytes;
+            m.q4k_dense_bytes += q4k_dense_bytes;
+            m.qwmma_dense_bytes += qwmma_dense_bytes;
         }
     }
 
@@ -1074,7 +1102,9 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         if (fs::is_regular_file(draft_path, ec)) {
             m.draft_bytes = (uint64_t) fs::file_size(draft_path, ec);
         }
-        gguf_context * dctx = gguf_init_from_file(draft_path.c_str(), gp);
+        // Dedicated metadata-only parameters for the draft probe, independent of target shard resolution.
+        const gguf_init_params draft_gp = { /*no_alloc=*/true, /*ctx=*/nullptr };
+        gguf_context * dctx = gguf_init_from_file(draft_path.c_str(), draft_gp);
         if (dctx) {
             std::string darch;
             gguf_read_str_key(dctx, "general.architecture", darch);
@@ -1141,6 +1171,7 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     if (!flag_in_argv(argc, argv, { "-mm", "--mmproj" }, &ov.mmproj_path)) {
         ov.mmproj_path = common_get_env("LLAMA_ARG_MMPROJ");
     }
+    parse_model_shard_args(argc, argv, ov.model_shards);
     if (flag_in_argv(argc, argv, { "--no-mmproj-offload" })) {
         ov.mmproj_no_offload = true;
     } else if (flag_in_argv(argc, argv, { "--mmproj-offload" })) {
@@ -3078,7 +3109,7 @@ valinor_plan valinor_autopilot_pre_init(
     }
 
     const valinor_hw_snapshot    hw    = valinor_probe_hw();
-    valinor_model_snapshot model = valinor_probe_model(ov.model_path, ov.draft_path);
+    valinor_model_snapshot model = valinor_probe_model(ov.model_path, ov.draft_path, &ov.model_shards);
     if (!ov.mmproj_path.empty()) {
         model.mmproj_path = ov.mmproj_path;
         std::error_code ec;

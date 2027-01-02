@@ -314,15 +314,18 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, const std::vector<std::string> & extras,
+        llama_shard_resolve::backbone_mode backbone_mode, FILE * file, llama_model_params & params) {
     try {
-        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, extras, backbone_mode, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+        model_ptr->resolved_backbone_paths = ml.resolved_backbone_paths;
+        model_ptr->resolved_extra_paths    = ml.resolved_extra_paths;
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {
@@ -385,6 +388,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         void * set_tensor_data_ud,
         const std::string & path_model,
         std::vector<std::string> & splits,
+        const std::vector<std::string> & extras,
+        llama_shard_resolve::backbone_mode backbone_mode,
         FILE * file,
         struct llama_model_params params) {
     {
@@ -428,7 +433,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params);
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, extras, backbone_mode, file, params);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -456,7 +461,8 @@ struct llama_model * llama_model_init_from_user(
     std::vector<std::string> splits = {};
     params.load_mode = LLAMA_LOAD_MODE_NONE;
     params.use_extra_bufts = false;
-    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
+    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*extras*/ {},
+        llama_shard_resolve::backbone_mode::auto_discover, /*file*/ nullptr, params);
 }
 // deprecated
 struct llama_model * llama_load_model_from_file(
@@ -468,8 +474,40 @@ struct llama_model * llama_load_model_from_file(
 struct llama_model * llama_model_load_from_file(
         const char * path_model,
         struct llama_model_params params) {
+    if (path_model == nullptr) {
+        LLAMA_LOG_ERROR("%s: path_model is NULL\n", __func__);
+        return nullptr;
+    }
     std::vector<std::string> splits = {};
-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*extras*/ {},
+        llama_shard_resolve::backbone_mode::auto_discover, /*file*/ nullptr, params);
+}
+
+struct llama_model * llama_model_load_from_file_ex(
+        const char * path_model,
+        const char ** extras,
+        size_t n_extras,
+        struct llama_model_params params) {
+    if (path_model == nullptr) {
+        LLAMA_LOG_ERROR("%s: path_model is NULL\n", __func__);
+        return nullptr;
+    }
+    if (n_extras > 0 && extras == nullptr) {
+        LLAMA_LOG_ERROR("%s: extras is NULL with n_extras = %zu\n", __func__, n_extras);
+        return nullptr;
+    }
+    std::vector<std::string> splits = {};
+    std::vector<std::string> extra_files;
+    extra_files.reserve(n_extras);
+    for (size_t i = 0; i < n_extras; ++i) {
+        if (extras[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: extras[%zu] is NULL\n", __func__, i);
+            return nullptr;
+        }
+        extra_files.push_back(extras[i]);
+    }
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, extra_files,
+        llama_shard_resolve::backbone_mode::auto_discover, /*file*/ nullptr, params);
 }
 
 struct llama_model * llama_model_load_from_splits(
@@ -477,15 +515,56 @@ struct llama_model * llama_model_load_from_splits(
         size_t n_paths,
         struct llama_model_params params) {
     std::vector<std::string> splits;
-    if (n_paths == 0) {
+    if (paths == nullptr || n_paths == 0) {
         LLAMA_LOG_ERROR("%s: list of splits is empty\n", __func__);
         return nullptr;
     }
     splits.reserve(n_paths);
     for (size_t i = 0; i < n_paths; ++i) {
+        if (paths[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: paths[%zu] is NULL\n", __func__, i);
+            return nullptr;
+        }
         splits.push_back(paths[i]);
     }
-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*extras*/ {},
+        llama_shard_resolve::backbone_mode::explicit_ordered, /*file*/ nullptr, params);
+}
+
+struct llama_model * llama_model_load_from_splits_ex(
+        const char ** paths,
+        size_t n_paths,
+        const char ** extras,
+        size_t n_extras,
+        struct llama_model_params params) {
+    std::vector<std::string> backbone;
+    if (paths == nullptr || n_paths == 0) {
+        LLAMA_LOG_ERROR("%s: list of splits is empty\n", __func__);
+        return nullptr;
+    }
+    if (n_extras > 0 && extras == nullptr) {
+        LLAMA_LOG_ERROR("%s: extras is NULL with n_extras = %zu\n", __func__, n_extras);
+        return nullptr;
+    }
+    backbone.reserve(n_paths);
+    for (size_t i = 0; i < n_paths; ++i) {
+        if (paths[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: paths[%zu] is NULL\n", __func__, i);
+            return nullptr;
+        }
+        backbone.push_back(paths[i]);
+    }
+    std::vector<std::string> extra_files;
+    extra_files.reserve(n_extras);
+    for (size_t i = 0; i < n_extras; ++i) {
+        if (extras[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: extras[%zu] is NULL\n", __func__, i);
+            return nullptr;
+        }
+        extra_files.push_back(extras[i]);
+    }
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, backbone.front(), backbone, extra_files,
+        llama_shard_resolve::backbone_mode::explicit_ordered, /*file*/ nullptr, params);
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {
@@ -495,7 +574,8 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
     }
     std::string path_model;
     std::vector<std::string> splits = {};
-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*extras*/ {},
+        llama_shard_resolve::backbone_mode::auto_discover, /*file*/ file, params);
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {

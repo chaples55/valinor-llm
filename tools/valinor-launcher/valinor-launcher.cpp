@@ -3178,6 +3178,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         bool hot_reload_pass = false;
         std::string migration_report;
         bool migration_pass = ValinorLauncherCore::run_legacy_migration_self_test(migration_report);
+        std::string arg_parse_report;
+        bool arg_parse_pass = ValinorLauncherCore::run_arg_parsing_self_test(arg_parse_report);
         std::string native_routing_report;
         bool native_routing_pass = ValinorLauncherCore::run_native_routing_self_test(native_routing_report);
         {
@@ -3446,10 +3448,11 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     r_keys && r_keys->status == 200 &&
                     isolation_pass && tooltip_pass &&
                     upd_schema_pass && upd_cmp_pass && upd_hardening_pass &&
-                    readiness_pass && live_probe_pass && hot_reload_pass && migration_pass && native_routing_pass &&
+                    readiness_pass && live_probe_pass && hot_reload_pass && migration_pass &&
+                    arg_parse_pass && native_routing_pass &&
                     native_cfg_pass && lora_ui_pass && native_telem_pass && vram_est_pass &&
                     ak_pass && vis_pass && sec_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_routing=%s | native_cfg=%s | lora_ui=%s | native_telem=%s | vram_est=%s | tooltips=%s | security=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | arg_parse=%s | native_routing=%s | native_cfg=%s | lora_ui=%s | native_telem=%s | vram_est=%s | tooltips=%s | security=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
@@ -3463,6 +3466,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             live_probe_report.c_str(),
             hot_reload_report.c_str(),
             migration_report.c_str(),
+            arg_parse_report.c_str(),
             native_routing_report.c_str(),
             native_cfg_pass ? "PASS" : "FAIL",
             lora_report.c_str(),
