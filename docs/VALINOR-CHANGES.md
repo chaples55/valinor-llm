@@ -6,6 +6,21 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2027-01-02 — Valinor `v1.3.3` (Candidate Hotfixes) — Native Effective Prefill-Chunk LoRA Sizing & Classic `qwen4exp` Conv-Slot / Rollback & Built-in MTP Vocab Warning (reported by `sigmaSd`)
+
+- **Valinor Native Effective Prefill Chunk, `512 → 2048` Raise Logging & LoRA/Pre-Vision Sizing (GitHub #32, reported by `sigmaSd`):**
+  - Added `IModelRunner::effective_max_prefill_chunk() const noexcept` (`valinor/engine/include/valinor/engine/model_runner.hpp`) and explicit overrides on `MuseGlimmerRunner`, `StandardDenseRunner`, and `NemotronHMoeRunner` so each runner reports the true largest prefill chunk/batch size it actually uses after `load()` (`0` before `load()`).
+  - Extracted pure `resolve_dense_effective_prefill_chunk()` and added single-line structured `core::log_diag_info("engine", "prefill", ...)` emission (`log_dense_prefill_chunk_raise()`) whenever `MuseGlimmerRunner::load()` / `StandardDenseRunner::load()` raises `-ub 512 → 2048`, reporting requested vs. effective chunk size, reason (`multi_gpu_tp` or `sufficient_free_vram`), and override guidance.
+  - Wired `eff_prefill_chunk = resolve_server_effective_prefill_chunk(lcfg.max_prefill_chunk, runner->effective_max_prefill_chunk())` into post-load LoRA scratch sizing (`LoraHook::init_gpu_ranks(..., max_lora_T, ...)`) and wired matching `predict_server_effective_prefill_chunk()` into pre-load VRAM estimates in `valinor/server/src/main.cpp` (both pre-vision SWA KV window and LoRA VRAM estimates right before `VisionPoolSizingInput`, plus Elastic KV budgeting and Autopilot LoRA sizing), preventing LoRA scratch overflows on `> 2048`-token prompts when `-ub 512` is raised to `2048`.
+  - Added fail-first Zone-1 CPU unit tests (`valinor/tests/unit/test_elastic_kv_and_lora_cpu.cpp`) and a 32-layer Muse GPU E2E reproducer (`valinor/tests/gpu/test_elastic_kv_and_lora_gpu.cpp`, pending GPU verification turn).
+- **Valinor Classic `qwen4exp` Conv-State Slot Bound, `LLAMA_GDN_REPLAY=0` Rollback Guard & Built-in MTP `--spec-draft-vocab` Warning (GitHub #31, reported by `sigmaSd`):**
+  - Bounded `qwen4exp` convolution rollback-state copies (`src/models/qwen4exp.cpp`, `build_conv_state_at`) to `min(n_rs_seq, tokens_in_batch) + 1` slots (instead of unconditionally copying all `n_rs_seq + 1` slots, e.g. `5` instead of `32` copies per GDN/PLE layer on a 4-token verify batch with `--spec-ngram-mod-n-max 31`).
+  - Tracked per-cell `last_n_tokens` in `llama_memory_recurrent` (`src/llama-memory-recurrent.{h,cpp}`) and cleanly refused overlong rollbacks (`rollback >= last_n_tokens`) with a clear `LLAMA_LOG_WARN` when `LLAMA_GDN_REPLAY=0` (preventing silent reads from unwritten recurrent/conv snapshot slots), plus added a warning on `gdn_replay` overlong refusals.
+  - Added `common_speculative_builtin_mtp_vocab_warning()` (`common/speculative.{h,cpp}`) and emitted a clear `LOG_WRN` whenever `--spec-draft-vocab` is passed while using a target model's built-in MTP layer (without `-md`), clarifying that built-in MTP shares the target's full LM head and ignores `--spec-draft-vocab` (also clarified `--spec-draft-vocab` help text in `common/arg.cpp`).
+  - Added fail-first Classic CPU regression tests in `tests/test-recurrent-state-rollback.cpp` (`qwen4exp` & `nemotron_h_moe`, verified under both `LLAMA_GDN_REPLAY=1` and `LLAMA_GDN_REPLAY=0`) and `tests/test-valinor-autopilot.cpp` (GPU live verification pending GPU turn).
+
+---
+
 ## 2027-01-01 — Valinor `v1.3.2` — Corrupt `.valkv` Disk Removal & `< 10 s` Cold Startup (`DirectShardReader`, Overlapped Prefetch, Parallel Repacking & Pre-HIP Draft Overlap)
 
 - **Corrupt `.valkv` Removal on Lazy SHA-256 Failure (`valinor/server/src/conversation_cache.cpp`, `valinor/tests/unit/test_cache_and_learning.cpp`):**

@@ -7910,6 +7910,22 @@ common_params common_base_params_to_speculative(const common_params & params) {
     return result;
 }
 
+std::string common_speculative_builtin_mtp_vocab_warning(const common_params_speculative & params) {
+    if (params.has_dft() || params.draft.vocab_path.empty()) {
+        return {};
+    }
+    const bool spec_mtp = std::find(params.types.begin(),
+                                    params.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.types.end();
+    if (!spec_mtp) {
+        return {};
+    }
+    return "--spec-draft-vocab ('" + params.draft.vocab_path +
+           "') is ignored when using the target model's built-in MTP layer (no -md external draft model): "
+           "built-in MTP shares the target model's full LM head and cannot cut it; "
+           "omit --spec-draft-vocab or pass an external MTP/DFlash draft model with -md";
+}
+
 struct common_speculative_init_result::impl {
     impl() = default;
 
@@ -8155,6 +8171,10 @@ common_speculative_init_result::common_speculative_init_result(
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
         model_path = params.model.path;
+
+        if (const std::string warn = common_speculative_builtin_mtp_vocab_warning(params.speculative); !warn.empty()) {
+            LOG_WRN("%s: %s\n", __func__, warn.c_str());
+        }
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 

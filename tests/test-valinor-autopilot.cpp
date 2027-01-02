@@ -3034,6 +3034,67 @@ static void test_single_gpu_all_vram_moe_skip_cmoe() {
     }
 }
 
+static void test_builtin_mtp_spec_draft_vocab_warning() {
+    // Issue #31 Point 2: warn clearly whenever --spec-draft-vocab is set while using the
+    // target model's built-in MTP layer (no external -md draft model), and stay silent otherwise.
+
+    // 1. Built-in MTP (no -md) + --spec-draft-vocab -> MUST warn
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp.draft.vocab_path = "/models/en-fr.bin";
+        const std::string w = common_speculative_builtin_mtp_vocab_warning(sp);
+        CHECK(!w.empty());
+        CHECK(w.find("--spec-draft-vocab") != std::string::npos);
+        CHECK(w.find("ignored") != std::string::npos);
+        CHECK(w.find("built-in MTP") != std::string::npos);
+        CHECK(w.find("/models/en-fr.bin") != std::string::npos);
+    }
+
+    // 2. Built-in MTP chained with ngram-mod (no -md) + --spec-draft-vocab -> MUST warn
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+        sp.draft.vocab_path = "/models/en-fr.bin";
+        const std::string w = common_speculative_builtin_mtp_vocab_warning(sp);
+        CHECK(!w.empty());
+        CHECK(w.find("--spec-draft-vocab") != std::string::npos);
+    }
+
+    // 3. External MTP drafter (-md path set) + --spec-draft-vocab -> MUST NOT warn
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp.draft.mparams.path = "/models/external-mtp-draft.gguf";
+        sp.draft.vocab_path = "/models/en-fr.bin";
+        CHECK(common_speculative_builtin_mtp_vocab_warning(sp).empty());
+    }
+
+    // 4. External MTP drafter via HF repo (-hfd) + --spec-draft-vocab -> MUST NOT warn
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp.draft.mparams.hf_repo = "org/external-mtp-draft";
+        sp.draft.vocab_path = "/models/en-fr.bin";
+        CHECK(common_speculative_builtin_mtp_vocab_warning(sp).empty());
+    }
+
+    // 5. Built-in MTP without --spec-draft-vocab -> MUST NOT warn
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        CHECK(common_speculative_builtin_mtp_vocab_warning(sp).empty());
+    }
+
+    // 6. Non-MTP spec type (e.g. ngram-mod only) + --spec-draft-vocab -> MUST NOT trigger built-in MTP warning
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+        sp.draft.vocab_path = "/models/en-fr.bin";
+        CHECK(common_speculative_builtin_mtp_vocab_warning(sp).empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3066,6 +3127,7 @@ int main() {
     test_free_ram_margin_and_ssd_streaming();
     test_hy_v4_flash_matrix_and_tp();
     test_single_gpu_all_vram_moe_skip_cmoe();
+    test_builtin_mtp_spec_draft_vocab_warning();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

@@ -55,6 +55,10 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // return true if the target and draft models have compatible vocabs
 bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
 
+// return an actionable warning message if --spec-draft-vocab is set while using the target model's
+// built-in MTP layer (no external -md draft model), or empty string otherwise
+std::string common_speculative_builtin_mtp_vocab_warning(const common_params_speculative & params);
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
 void common_speculative_free(common_speculative * spec);

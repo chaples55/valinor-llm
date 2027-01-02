@@ -4529,8 +4529,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
     add_opt(common_arg(
         {"--spec-draft-vocab"}, "FNAME",
-        "MTP draft: the tokens it may propose, a file of int32 token ids (little-endian, as Strata's draft_vocab*.bin);\n"
-        "the draft's LM head is cut to them at load (FR-Spec), a smaller head is faster (default: unused, whole head)",
+        "external MTP/DFlash draft (-md): the tokens it may propose, a file of int32 token ids (little-endian);\n"
+        "the external draft's LM head is cut to them at load (FR-Spec); ignored by built-in target MTP layers (default: unused, whole head)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.vocab_path = value;
         }
