@@ -1612,7 +1612,8 @@ std::vector<std::string> make_c5_vocab(uint32_t V) {
 Status write_c5_toy_muse_gguf(
     const std::filesystem::path& path,
     uint32_t context_length = 256u,
-    uint32_t n_layers = 2u) {
+    uint32_t n_layers = 2u,
+    uint32_t sliding_window = 64u) {
     constexpr uint32_t H = 256u, FFN = 512u, n_hq = 4u, n_hkv = 2u, D = 64u, V = 256u;
     constexpr uint32_t Q_DIM = n_hq * D, K_DIM = n_hkv * D;
     uint32_t rng = 0xC5A10001u;
@@ -1670,7 +1671,7 @@ Status write_c5_toy_muse_gguf(
     kv.write_kv_f32("muse-glimmer.rope.freq_base", 500000.0f);
     kv.write_kv_f32("muse-glimmer.rope.freq_base_swa", 10000.0f);
     kv.write_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
-    kv.write_kv_u32("muse-glimmer.attention.sliding_window", 64u);
+    kv.write_kv_u32("muse-glimmer.attention.sliding_window", sliding_window);
     std::vector<bool> swa_pat(n_layers, true);
     for (uint32_t l = 0u; l < n_layers; ++l) {
         swa_pat[l] = (n_layers == 2u) ? (l == 0u) : ((l % 4u) != 3u);
@@ -2102,7 +2103,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     std::filesystem::create_directories(dir);
     const auto model_path = dir / "toy_muse_32L_4096.gguf";
     const auto lora_path  = dir / "toy_muse_32L_lora.gguf";
-    REQUIRE_MESSAGE(write_c5_toy_muse_gguf(model_path, 4096u, 32u).ok(), "failed writing 32L toy muse gguf");
+    REQUIRE_MESSAGE(write_c5_toy_muse_gguf(model_path, 4096u, 32u, 4096u).ok(), "failed writing 32L toy muse gguf");
 
     constexpr uint32_t H = 256u, FFN = 512u, Q_DIM = 256u, R = 8u;
     uint32_t rng = 0x32320001u;
@@ -2110,12 +2111,12 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     lsp.architecture = "muse-glimmer";
     auto make_pair = [&](uint32_t layer, ProjectionKind kind, uint32_t in_dim, uint32_t out_dim) {
         SyntheticLoraPairSpec p{};
-        p.layer   = layer;
-        p.kind    = kind;
-        p.in_dim  = in_dim;
-        p.out_dim = out_dim;
-        p.rank    = R;
-        p.dtype   = GgufQuantType::F16;
+        p.layer_idx = layer;
+        p.proj      = kind;
+        p.in_dim    = in_dim;
+        p.out_dim   = out_dim;
+        p.rank      = R;
+        p.qtype     = GgufQuantType::F16;
         p.a_f32.resize(static_cast<size_t>(R) * in_dim);
         p.b_f32.resize(static_cast<size_t>(out_dim) * R);
         for (float& v : p.a_f32) v = rand_f32(rng, 0.25f);
@@ -2174,11 +2175,13 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     SamplingConfig greedy{};
     greedy.temperature = 0.0f;
 
+    const std::array<ActiveLoraRef, 1> active_on = {ActiveLoraRef{"issue32", 1.0f}};
+
     // 1. Prove old 8c38a811b sizing (max_T = cfg.max_prefill_chunk = 512) fails cleanly on 2400-token prompt!
     {
         REQUIRE_MESSAGE(lora_hook.init_gpu_ranks(rank_devs, cfg.max_prefill_chunk, 0u, &shard_plan).ok(),
                         "init_gpu_ranks(512) failed");
-        REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+        REQUIRE(lora_hook.set_active_adapters(active_on).ok());
         ForwardRequest pre{};
         pre.seq_id           = 0u;
         pre.tokens           = prompt;
@@ -2198,7 +2201,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
                     "init_gpu_ranks(2048) failed");
 
     // 2a. LoRA active on 2400-token prompt + 4 decode steps
-    REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+    REQUIRE(lora_hook.set_active_adapters(active_on).ok());
     ForwardRequest pre{};
     pre.seq_id           = 0u;
     pre.tokens           = prompt;
@@ -2206,7 +2209,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     pre.use_prefix_cache = false;
     auto pr_lora = runner->prefill(pre);
     REQUIRE_MESSAGE(pr_lora.ok(), pr_lora.status().to_string());
-    int32_t next_tok = pr_lora.value().sampled_token;
+    int32_t next_tok = pr_lora.value().next_token;
     for (uint32_t s = 0u; s < 4u; ++s) {
         ForwardRequest dec{};
         dec.seq_id           = 0u;
@@ -2215,7 +2218,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
         dec.use_prefix_cache = false;
         auto dr = runner->decode_step(dec);
         REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
-        next_tok = dr.value().sampled_token;
+        next_tok = dr.value().next_token;
     }
     auto logits_lora = runner->get_last_logits_f32();
     REQUIRE_MESSAGE(logits_lora.ok(), logits_lora.status().to_string());
@@ -2223,7 +2226,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     // 2b. LoRA disabled baseline on same 2400-token prompt proves LoRA actually took effect on chunk T=2048!
     runner->free_seq(0u);
     runner->clear_kv();
-    REQUIRE(lora_hook.set_active_adapters_for_request({}).ok());
+    lora_hook.clear_active_adapters();
     auto pr_base = runner->prefill(pre);
     REQUIRE_MESSAGE(pr_base.ok(), pr_base.status().to_string());
     auto logits_base_pre = runner->get_last_logits_f32();
@@ -2232,7 +2235,7 @@ TEST_CASE("Issue #32 GPU E2E: MuseGlimmerRunner -ub 512 raised to 2048 + LoRA ON
     // Re-run prefill only with LoRA ON to compare directly against prefill-only base logits
     runner->free_seq(0u);
     runner->clear_kv();
-    REQUIRE(lora_hook.set_active_adapters_for_request({{"issue32", 1.0f}}).ok());
+    REQUIRE(lora_hook.set_active_adapters(active_on).ok());
     auto pr_lora2 = runner->prefill(pre);
     REQUIRE_MESSAGE(pr_lora2.ok(), pr_lora2.status().to_string());
     auto logits_lora_pre = runner->get_last_logits_f32();
